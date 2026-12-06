@@ -43,6 +43,12 @@ and its CI/release workflows.
   headers, enforce request timeouts, and cap response body reads.
 - **Cleartext HTTP warnings.** Sending `nsec` or session credentials to a non-loopback `http://` URL emits a clear
   warning on stderr; always prefer HTTPS outside loopback.
+- **Automatic updates.** Registry lookups allow only `https://` URLs (plus loopback `http://` for local testing), cap
+  responses (`256 KiB` dist-tags, `1 MiB` packument), enforce at most 3 manual redirects while rejecting `https:` ->
+  `http:` downgrades and credentialed targets, and reject prereleases or downgrades. Global upgrades run without a
+  shell from the OS temp directory with `--ignore-scripts`, `npm_config_ignore_scripts=true`, and stripped `SOLTASK_*`
+  and unsafe `npm_config_*` env vars, using symlink-refusing `0600`/`0700` state and nonce-verified lockfiles with no
+  privilege escalation.
 - **Zero runtime dependencies.** `dependencies` is empty, leaving no transitive runtime supply chain to audit.
 
 ## Supply-chain and release protections

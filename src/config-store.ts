@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fchmodSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fchmodSync, mkdirSync, openSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import {
@@ -13,7 +13,7 @@ import {
   withoutSessionFields,
 } from "./config.js";
 import { CliError, EXIT_RUNTIME } from "./errors.js";
-import { O_NOFOLLOW_SAFE, O_NONBLOCK_SAFE, tryLstat } from "./fsutil.js";
+import { isProcessAlive, readLockMeta, tryLstat } from "./fsutil.js";
 import type { MeCommunity, MeProfile } from "./types.js";
 import { errorCode, errorMessage, isObject, nonEmptyString, utcNowIso, type JsonObject } from "./util.js";
 
@@ -21,7 +21,6 @@ const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_LOCK_STALE_MS = 10_000;
 const DEFAULT_LOCK_MIN_BACKOFF_MS = 10;
 const DEFAULT_LOCK_MAX_BACKOFF_MS = 25;
-const MAX_LOCK_BYTES = 4096;
 const FRESH_EMPTY_LOCK_GRACE_MS = 200;
 
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
@@ -31,56 +30,6 @@ function sleepSync(ms: number): void {
     return;
   }
   Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return errorCode(err) === "EPERM";
-  }
-}
-
-interface LockMeta {
-  pid?: number;
-  host?: string;
-  createdAt?: number;
-  nonce?: string;
-}
-
-function readLockMeta(lockPath: string): LockMeta | null {
-  try {
-    const fd = openSync(lockPath, constants.O_RDONLY | O_NOFOLLOW_SAFE | O_NONBLOCK_SAFE);
-    try {
-      const buf = Buffer.allocUnsafe(MAX_LOCK_BYTES);
-      let offset = 0;
-      while (offset < buf.length) {
-        const count = readSync(fd, buf, offset, buf.length - offset, null);
-        if (count === 0) {
-          break;
-        }
-        offset += count;
-      }
-      if (offset === 0) {
-        return null;
-      }
-      const parsed: unknown = JSON.parse(buf.subarray(0, offset).toString("utf8"));
-      if (!isObject(parsed)) {
-        return null;
-      }
-      return {
-        ...(typeof parsed["pid"] === "number" ? { pid: parsed["pid"] } : {}),
-        ...(typeof parsed["host"] === "string" ? { host: parsed["host"] } : {}),
-        ...(typeof parsed["createdAt"] === "number" ? { createdAt: parsed["createdAt"] } : {}),
-        ...(typeof parsed["nonce"] === "string" ? { nonce: parsed["nonce"] } : {}),
-      };
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
 }
 
 function sleepJittered(remaining: number, minBackoffMs: number, maxBackoffMs: number): void {

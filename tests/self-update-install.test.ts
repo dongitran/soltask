@@ -206,19 +206,21 @@ describe("detectInstallLocation (POSIX and Windows)", () => {
       ).toBe("volta");
     }
 
-    // Ephemeral runners: npx, pnpm dlx, bunx
-    for (const pkgDir of [
-      "/opt/home/.npm/_npx/abc123/node_modules/soltask",
-      "/opt/home/.cache/pnpm/dlx/xyz/node_modules/soltask",
-      "/tmp/dlx-12345/node_modules/soltask",
-      "/tmp/bunx-1000-soltask@latest/node_modules/soltask",
-    ]) {
+    // Ephemeral runners: npx, pnpm dlx, Windows pnpm-cache\dlx, bunx
+    for (const [platform, pkgDir] of [
+      ["linux", "/opt/home/.npm/_npx/abc123/node_modules/soltask"],
+      ["linux", "/opt/home/.cache/pnpm/dlx/xyz/node_modules/soltask"],
+      ["win32", "C:\\AppData\\Local\\pnpm-cache\\dlx\\abc123\\node_modules\\soltask"],
+      ["linux", "/tmp/dlx-12345/node_modules/soltask"],
+      ["linux", "/tmp/bunx-1000-soltask@latest/node_modules/soltask"],
+    ] as const) {
+      const sep = platform === "win32" ? "\\" : "/";
       const loc = detectInstallLocation({
-        binPath: `${pkgDir}/dist/index.js`,
+        binPath: `${pkgDir}${sep}dist${sep}index.js`,
         packageName: "soltask",
-        platform: "linux",
+        platform,
         realpath: (p) => p,
-        exists: existsSet([`${pkgDir}/package.json`]),
+        exists: existsSet([`${pkgDir}${sep}package.json`], platform === "win32"),
         isWritable: () => true,
       });
       expect(loc.kind, pkgDir).toBe("npx");
@@ -481,6 +483,8 @@ describe("sanitizeInstallEnv and runInstall", () => {
         npm_config_registry: "https://old.example.org",
         BAD_NUL: "has\0nul",
         UNDEF: undefined,
+        constructor: "polluted",
+        prototype: "polluted",
       },
       "https://mirror.example.org",
     );
@@ -510,6 +514,9 @@ describe("sanitizeInstallEnv and runInstall", () => {
       "npm_config_update_notifier",
       "BAD_NUL",
       "UNDEF",
+      "constructor",
+      "prototype",
+      "__proto__",
     ]) {
       expect(Object.hasOwn(clean, forbidden), forbidden).toBe(false);
     }

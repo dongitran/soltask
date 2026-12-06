@@ -4,7 +4,7 @@ import { readBoundedUtf8 } from "../fsutil.js";
 import { readBoundedResponse } from "../http/sse.js";
 import { errorMessage, isObject, oneLine } from "../util.js";
 import { PROGRAM } from "../version.js";
-import { parseSemver } from "./policy.js";
+import { isCanonicalSemver, trimTrailingSlashes } from "./policy.js";
 
 export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
 export const ENV_NPM_REGISTRY = "SOLTASK_NPM_REGISTRY";
@@ -14,13 +14,13 @@ export const MAX_PACKUMENT_BYTES = 1024 * 1024;
 export const MAX_NPMRC_BYTES = 64 * 1024;
 
 const MAX_REDIRECTS = 3;
-const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
-const FALLBACK_STATUSES: ReadonlySet<number> = new Set([400, 404, 405, 501]);
+const REDIRECTS: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+const FALLBACKS: ReadonlySet<number> = new Set([400, 404, 405, 501]);
 // eslint-disable-next-line no-control-regex -- rejecting control characters in URLs is intentional
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROLS_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const HTTP_PREFIX_RE = /^https?:\/\/[^/?#]/i;
 const AUTHORITY_RE = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i;
-const NPMRC_REGISTRY_RE = /^registry\s*=\s*(.+)$/;
+const NPMRC_REG_RE = /^registry\s*=\s*(.+)$/;
 
 export type LatestVersionResult =
   | { readonly ok: true; readonly latest: string }
@@ -32,21 +32,26 @@ export interface FetchLatestOptions {
   readonly userAgent?: string;
 }
 
-function validPort(url: URL): boolean {
-  return url.port === "" || (Number(url.port) >= 1 && Number(url.port) <= 65535);
-}
+const fail = (reason: string, status?: number): { readonly ok: false; readonly reason: string; readonly status?: number } =>
+  status === undefined ? { ok: false, reason } : { ok: false, reason, status };
 
-/** Validates and normalizes a registry URL: HTTPS for remote hosts, HTTP allowed only on loopback. */
+const isValidHttpUrl = (u: URL): boolean =>
+  (u.protocol === "http:" || u.protocol === "https:") &&
+  u.hostname !== "" &&
+  (u.port === "" || (Number(u.port) >= 1 && Number(u.port) <= 65535));
+
 export function normalizeRegistryUrl(value: string | undefined): string | undefined {
-  if (value === undefined || CONTROL_CHARS_RE.test(value)) {
+  if (value === undefined || CONTROLS_RE.test(value)) {
     return undefined;
   }
   const text = value.trim();
-  if (text === "" || !HTTP_PREFIX_RE.test(text)) {
-    return undefined;
-  }
-  const authority = AUTHORITY_RE.exec(text)?.[1] ?? "";
-  if (authority.includes("@") || text.includes("?") || text.includes("#")) {
+  if (
+    text === "" ||
+    !HTTP_PREFIX_RE.test(text) ||
+    text.includes("?") ||
+    text.includes("#") ||
+    (AUTHORITY_RE.exec(text)?.[1] ?? "").includes("@")
+  ) {
     return undefined;
   }
   let url: URL;
@@ -55,17 +60,10 @@ export function normalizeRegistryUrl(value: string | undefined): string | undefi
   } catch {
     return undefined;
   }
-  if (
-    (url.protocol !== "http:" && url.protocol !== "https:") ||
-    url.hostname === "" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    !validPort(url) ||
-    isNonLoopbackHttp(url.toString())
-  ) {
+  if (!isValidHttpUrl(url) || url.username !== "" || url.password !== "" || isNonLoopbackHttp(url.toString())) {
     return undefined;
   }
-  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
+  return `${url.protocol}//${url.host}${trimTrailingSlashes(url.pathname)}`;
 }
 
 export function readUserNpmrc(homeDirectory: string): string | undefined {
@@ -79,30 +77,22 @@ function registryFromNpmrc(content: string | undefined): string | undefined {
     if (line === "" || line.startsWith("#") || line.startsWith(";")) {
       continue;
     }
-    const match = NPMRC_REGISTRY_RE.exec(line);
-    if (match === null) {
-      continue;
+    const m = NPMRC_REG_RE.exec(line);
+    if (m !== null) {
+      const v = (m[1] ?? "").trim();
+      found = v.replace(/^(['"])(.*)\1$/, "$2").trim();
     }
-    let val = (match[1] ?? "").trim();
-    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
-      val = val.slice(1, -1).trim();
-    }
-    found = val;
   }
   return found;
 }
 
-function envNpmRegistry(env: NodeJS.ProcessEnv): string | undefined {
-  if (env["npm_config_registry"] !== undefined) {
-    return env["npm_config_registry"];
-  }
-  return Object.entries(env).find(([k, v]) => k.toLowerCase() === "npm_config_registry" && v !== undefined)?.[1];
-}
-
 export function resolveRegistryUrl(env: NodeJS.ProcessEnv, userNpmrc: string | undefined): string {
+  const npmEnv =
+    env["npm_config_registry"] ??
+    Object.entries(env).find(([k, v]) => k.toLowerCase() === "npm_config_registry" && v !== undefined)?.[1];
   return (
     normalizeRegistryUrl(env[ENV_NPM_REGISTRY]) ??
-    normalizeRegistryUrl(envNpmRegistry(env)) ??
+    normalizeRegistryUrl(npmEnv) ??
     normalizeRegistryUrl(registryFromNpmrc(userNpmrc)) ??
     DEFAULT_NPM_REGISTRY
   );
@@ -112,18 +102,10 @@ type JsonFetchResult =
   | { readonly ok: true; readonly data: Record<string, unknown> }
   | { readonly ok: false; readonly status?: number; readonly reason: string };
 
-async function cancelBody(response: Response): Promise<void> {
-  try {
-    await response.body?.cancel();
-  } catch {
-    // Best-effort stream cancellation.
-  }
-}
-
 function validateRedirect(currentUrl: string, rawLocation: string): { ok: true; url: string } | { ok: false; reason: string } {
   const from = redactUrl(currentUrl);
-  if (CONTROL_CHARS_RE.test(rawLocation)) {
-    return { ok: false, reason: `refusing redirect with control characters from ${from}` };
+  if (CONTROLS_RE.test(rawLocation)) {
+    return fail(`redirect control chars from ${from}`);
   }
   let current: URL;
   let next: URL;
@@ -131,22 +113,30 @@ function validateRedirect(currentUrl: string, rawLocation: string): { ok: true; 
     current = new URL(currentUrl);
     next = new URL(rawLocation.trim(), current);
   } catch {
-    return { ok: false, reason: `invalid redirect target from ${from}` };
+    return fail(`invalid redirect from ${from}`);
   }
   const target = redactUrl(next.toString());
-  if ((next.protocol !== "http:" && next.protocol !== "https:") || next.hostname === "" || !validPort(next)) {
-    return { ok: false, reason: `refusing invalid redirect to ${target}` };
+  if (!isValidHttpUrl(next)) {
+    return fail(`invalid redirect to ${target}`);
   }
   if (current.protocol === "https:" && next.protocol === "http:") {
-    return { ok: false, reason: `refusing HTTPS to HTTP redirect downgrade to ${target}` };
+    return fail(`HTTPS-to-HTTP redirect downgrade to ${target}`);
   }
   if (isNonLoopbackHttp(next.toString())) {
-    return { ok: false, reason: `refusing insecure non-loopback HTTP redirect to ${target}` };
+    return fail(`insecure HTTP redirect to ${target}`);
   }
   if (next.username !== "" || next.password !== "") {
-    return { ok: false, reason: `refusing credentialed redirect to ${target}` };
+    return fail(`credentialed redirect to ${target}`);
   }
   return { ok: true, url: next.toString() };
+}
+
+async function drainBody(r: Response): Promise<void> {
+  try {
+    await r.body?.cancel();
+  } catch {
+    // Ignore stream-cancel errors.
+  }
 }
 
 async function fetchJsonBounded(
@@ -168,17 +158,18 @@ async function fetchJsonBounded(
         signal,
       });
     } catch (err) {
-      return { ok: false, reason: oneLine(errorMessage(err)) };
+      return fail(oneLine(errorMessage(err)));
     }
 
-    if (REDIRECT_STATUSES.has(response.status)) {
-      await cancelBody(response);
+    const safe = redactUrl(url);
+    if (REDIRECTS.has(response.status)) {
+      await drainBody(response);
       const location = response.headers.get("location");
       if (location === null || location.trim() === "") {
-        return { ok: false, reason: `redirect without Location header from ${redactUrl(url)}` };
+        return fail(`redirect without Location from ${safe}`);
       }
       if (hops >= MAX_REDIRECTS) {
-        return { ok: false, reason: `too many redirects from ${redactUrl(url)}` };
+        return fail(`too many redirects from ${safe}`);
       }
       const next = validateRedirect(url, location);
       if (!next.ok) {
@@ -189,33 +180,24 @@ async function fetchJsonBounded(
     }
 
     if (!response.ok) {
-      await cancelBody(response);
-      return { ok: false, status: response.status, reason: `HTTP ${response.status} from ${redactUrl(url)}` };
-    }
-
-    let bytes: Buffer;
-    try {
-      bytes = await readBoundedResponse(response, redactUrl(url), maxBytes, signal);
-    } catch (err) {
-      return { ok: false, reason: oneLine(errorMessage(err)) };
+      await drainBody(response);
+      return fail(`HTTP ${response.status} from ${safe}`, response.status);
     }
 
     try {
+      const bytes = await readBoundedResponse(response, safe, maxBytes, signal);
       const parsed: unknown = JSON.parse(bytes.toString("utf8"));
-      return isObject(parsed)
-        ? { ok: true, data: parsed }
-        : { ok: false, reason: `unexpected JSON payload from ${redactUrl(url)}` };
-    } catch {
-      return { ok: false, reason: `invalid JSON from ${redactUrl(url)}` };
+      return isObject(parsed) ? { ok: true, data: parsed } : fail(`unexpected JSON from ${safe}`);
+    } catch (err) {
+      return fail(err instanceof SyntaxError ? `invalid JSON from ${safe}` : oneLine(errorMessage(err)));
     }
   }
 }
 
-function validateLatest(candidate: unknown): LatestVersionResult {
-  return typeof candidate === "string" && parseSemver(candidate) !== undefined
+const validateLatest = (candidate: unknown): LatestVersionResult =>
+  typeof candidate === "string" && isCanonicalSemver(candidate)
     ? { ok: true, latest: candidate.trim() }
-    : { ok: false, reason: "registry response did not include a valid latest version" };
-}
+    : fail("registry response did not include a valid latest version");
 
 export async function fetchLatestVersion(
   packageName: string,
@@ -224,43 +206,35 @@ export async function fetchLatestVersion(
 ): Promise<LatestVersionResult> {
   const base = normalizeRegistryUrl(registryUrl);
   if (base === undefined) {
-    const safeUrl = redactUrl(registryUrl);
-    const prefix = isNonLoopbackHttp(registryUrl.trim())
+    const label = isNonLoopbackHttp(registryUrl.trim())
       ? "refusing insecure non-loopback HTTP registry"
       : "invalid registry URL";
-    return { ok: false, reason: `${prefix} ${safeUrl}` };
+    return fail(`${label} ${redactUrl(registryUrl)}`);
   }
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const userAgent = options.userAgent ?? PROGRAM;
+  const get = (path: string, accept: string, max: number): Promise<JsonFetchResult> =>
+    fetchJsonBounded(
+      `${base}${path}`,
+      accept,
+      max,
+      options.userAgent ?? PROGRAM,
+      options.fetchImpl ?? fetch,
+      signal,
+    );
   const signal = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
   const encoded = encodeURIComponent(packageName);
 
-  const distTags = await fetchJsonBounded(
-    `${base}/-/package/${encoded}/dist-tags`,
-    "application/json",
-    MAX_DIST_TAGS_BYTES,
-    userAgent,
-    fetchImpl,
-    signal,
-  );
+  const distTags = await get(`/-/package/${encoded}/dist-tags`, "application/json", MAX_DIST_TAGS_BYTES);
   if (distTags.ok) {
     return validateLatest(distTags.data["latest"]);
   }
-  if (distTags.status === undefined || !FALLBACK_STATUSES.has(distTags.status)) {
-    return { ok: false, reason: distTags.reason };
+  if (distTags.status === undefined || !FALLBACKS.has(distTags.status)) {
+    return fail(distTags.reason);
   }
 
-  const packument = await fetchJsonBounded(
-    `${base}/${encoded}`,
-    "application/vnd.npm.install-v1+json",
-    MAX_PACKUMENT_BYTES,
-    userAgent,
-    fetchImpl,
-    signal,
-  );
+  const packument = await get(`/${encoded}`, "application/vnd.npm.install-v1+json", MAX_PACKUMENT_BYTES);
   if (!packument.ok) {
-    return { ok: false, reason: packument.reason };
+    return fail(packument.reason);
   }
   const tags = packument.data["dist-tags"];
   return validateLatest(isObject(tags) ? tags["latest"] : undefined);

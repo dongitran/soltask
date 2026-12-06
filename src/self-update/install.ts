@@ -4,7 +4,7 @@ import { constants as osConstants, tmpdir } from "node:os";
 import { posix, win32 } from "node:path";
 import { readBoundedUtf8 } from "../fsutil.js";
 import { errorMessage, isObject, nonEmptyString, oneLine, truncate } from "../util.js";
-import { ENV_AUTO_UPDATE, ENV_REEXEC_MARKER, type InstallKind, type InstallLocation } from "./policy.js";
+import { ENV_AUTO_UPDATE, ENV_REEXEC_MARKER, trimTrailingSlashes, type InstallKind, type InstallLocation } from "./policy.js";
 
 export type SpawnLike = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
 
@@ -34,7 +34,6 @@ export interface BuildInstallCommandOptions {
   readonly execPath?: string;
   readonly platform?: NodeJS.Platform;
   readonly exists?: (path: string) => boolean;
-  readonly realpath?: (path: string) => string;
 }
 
 export type InstallResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -73,9 +72,8 @@ export const DEFAULT_INSTALL_TIMEOUT_MS = 180_000;
 
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_STDERR_CHARS = 4_000;
-const MAX_PARENT_STEPS = 64;
-const EPHEMERAL_RE = /(?:^|\/)(?:_npx|pnpm\/dlx|\.cache\/pnpm\/dlx|dlx-[^/]+|bunx-[^/]+)\//;
-const MANAGER_PATTERNS: ReadonlyArray<readonly [RegExp, InstallKind, string, boolean]> = [
+const EPHEMERAL_RE = /(?:^|\/)(?:_npx|pnpm(?:-cache)?\/dlx|dlx-[^/]+|bunx-[^/]+)\//;
+const MANAGERS: ReadonlyArray<readonly [RegExp, InstallKind, string, boolean]> = [
   [/(?:^|\/)\.?volta\/tools\/image\/packages\//i, "volta", "Volta managed install", false],
   [/(?:^|\/)\.bun\/install\/global\//, "bun-global", "Bun global install", true],
   [/(?:^|\/)(?:\.config\/yarn\/global|yarn\/(?:data\/)?global\/node_modules)\//, "yarn-global", "Yarn global install", true],
@@ -87,24 +85,23 @@ const NPM_FOOTGUN_RE =
 // eslint-disable-next-line no-control-regex -- stripping ANSI escape sequences from child stderr is intentional
 const ANSI_CSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 const SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+const PROTO_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+const UPGRADABLE: ReadonlySet<InstallKind> = new Set(["npm-global", "pnpm-global", "yarn-global", "bun-global", "volta"]);
 
 const pathFor = (platform: NodeJS.Platform): typeof posix => (platform === "win32" ? win32 : posix);
-
 const loc = (
   kind: InstallKind,
-  packageDirectory: string | undefined,
-  prefix: string | undefined,
-  writable: boolean,
   detail: string,
+  packageDirectory?: string,
+  writable = false,
+  prefix?: string,
 ): InstallLocation => ({ kind, packageDirectory, prefix, writable, detail });
 
-export function isUpgradableKind(kind: InstallKind): boolean {
-  return kind === "npm-global" || kind === "pnpm-global" || kind === "yarn-global" || kind === "bun-global" || kind === "volta";
-}
+export const isUpgradableKind = (kind: InstallKind): boolean => UPGRADABLE.has(kind);
 
 function normPath(path: string, platform: NodeJS.Platform): string {
-  const slashed = path.replaceAll("\\", "/").replace(/\/+$/, "");
-  return `${platform === "win32" ? slashed.toLowerCase() : slashed}/`;
+  const s = trimTrailingSlashes(path.replaceAll("\\", "/"));
+  return `${platform === "win32" ? s.toLowerCase() : s}/`;
 }
 
 function defaultWritable(target: string): boolean {
@@ -131,9 +128,8 @@ function readManifest(manifestPath: string): { name: string | undefined; version
   }
 }
 
-export function readPackageVersion(packageDirectory: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  return readManifest(pathFor(platform).join(packageDirectory, "package.json"))?.version;
-}
+export const readPackageVersion = (packageDirectory: string, platform: NodeJS.Platform = process.platform): string | undefined =>
+  readManifest(pathFor(platform).join(packageDirectory, "package.json"))?.version;
 
 function walkForPackage(
   startDir: string,
@@ -143,8 +139,7 @@ function walkForPackage(
   customExists: boolean,
 ): { readonly directory: string; readonly version: string | undefined } | undefined {
   const p = pathFor(platform);
-  let cur = startDir;
-  for (let i = 0; i < MAX_PARENT_STEPS; i += 1) {
+  for (let cur = startDir, i = 0; i < 64; i += 1) {
     const manifestPath = p.join(cur, "package.json");
     if (existsFn(manifestPath)) {
       const m = readManifest(manifestPath);
@@ -179,40 +174,9 @@ export function findPackageManifest(
 
 function findNodeModules(pkgDir: string, packageName: string, platform: NodeJS.Platform): string | undefined {
   const p = pathFor(platform);
-  const candidate =
-    packageName.startsWith("@") && packageName.includes("/") ? p.dirname(p.dirname(pkgDir)) : p.dirname(pkgDir);
-  const base = p.basename(candidate);
-  return (platform === "win32" ? base.toLowerCase() === "node_modules" : base === "node_modules") ? candidate : undefined;
-}
-
-function npmPrefixFor(
-  pkgDir: string,
-  packageName: string,
-  platform: NodeJS.Platform,
-  binName: string,
-  existsFn: (path: string) => boolean,
-): { prefix: string; nodeModules: string } | undefined {
-  const p = pathFor(platform);
-  const nodeModules = findNodeModules(pkgDir, packageName, platform);
-  if (nodeModules === undefined) {
-    return undefined;
-  }
-  const parent = p.dirname(nodeModules);
-  if (existsFn(p.join(parent, "package.json"))) {
-    return undefined;
-  }
-  if (platform === "win32") {
-    const shims = [`${binName}.cmd`, `${binName}.ps1`, binName, "npm.cmd", "npm"];
-    return p.basename(parent).toLowerCase() === "npm" || shims.some((s) => existsFn(p.join(parent, s)))
-      ? { prefix: parent, nodeModules }
-      : undefined;
-  }
-  return p.basename(parent) === "lib" ? { prefix: p.dirname(parent), nodeModules } : undefined;
-}
-
-function allWritable(targets: readonly (string | undefined)[], isWritableFn: (path: string) => boolean): boolean {
-  const unique = new Set(targets.filter((t): t is string => t !== undefined && t !== ""));
-  return unique.size > 0 && [...unique].every((t) => isWritableFn(t));
+  const cand = packageName.startsWith("@") && packageName.includes("/") ? p.dirname(p.dirname(pkgDir)) : p.dirname(pkgDir);
+  const base = p.basename(cand);
+  return (platform === "win32" ? base.toLowerCase() === "node_modules" : base === "node_modules") ? cand : undefined;
 }
 
 export function detectInstallLocation(options: DetectInstallLocationOptions): InstallLocation {
@@ -224,57 +188,59 @@ export function detectInstallLocation(options: DetectInstallLocationOptions): In
   const isWritableFn = options.isWritable ?? defaultWritable;
 
   if (options.binPath.trim() === "") {
-    return loc("unknown", undefined, undefined, false, "binary path is empty");
+    return loc("unknown", "binary path is empty");
   }
   let resolvedBin: string;
   try {
     resolvedBin = realpathFn(options.binPath);
   } catch {
-    return loc("unknown", undefined, undefined, false, "binary path could not be resolved");
+    return loc("unknown", "binary path could not be resolved");
   }
 
-  const pkgDir = walkForPackage(
-    p.dirname(resolvedBin),
-    options.packageName,
-    platform,
-    existsFn,
-    options.exists !== undefined,
-  )?.directory;
+  const pkgDir = walkForPackage(p.dirname(resolvedBin), options.packageName, platform, existsFn, options.exists !== undefined)?.directory;
   if (pkgDir === undefined) {
-    return loc("unknown", undefined, undefined, false, "no matching package.json found above binary");
+    return loc("unknown", "no matching package.json found above binary");
   }
 
   const normalized = normPath(pkgDir, platform);
   const nm = findNodeModules(pkgDir, options.packageName, platform);
   const parentDir = p.dirname(pkgDir);
+  const writable = (...extra: (string | undefined)[]): boolean => {
+    const unique = new Set([pkgDir, parentDir, ...extra].filter((t): t is string => t !== undefined && t !== ""));
+    return unique.size > 0 && [...unique].every((t) => isWritableFn(t));
+  };
 
   if (EPHEMERAL_RE.test(normalized)) {
-    return loc("npx", pkgDir, undefined, false, "ephemeral package runner cache");
+    return loc("npx", "ephemeral package runner cache", pkgDir);
   }
-  for (const [pattern, kind, detail, checkNm] of MANAGER_PATTERNS) {
+  for (const [pattern, kind, detail, checkNm] of MANAGERS) {
     if (pattern.test(normalized)) {
-      return loc(kind, pkgDir, undefined, allWritable([pkgDir, parentDir, checkNm ? nm : undefined], isWritableFn), detail);
+      return loc(kind, detail, pkgDir, writable(checkNm ? nm : undefined));
     }
   }
   const pnpmHome = nonEmptyString(options.env?.["PNPM_HOME"]);
   if (pnpmHome !== undefined && normalized.startsWith(`${normPath(pnpmHome, platform)}global/`)) {
-    return loc("pnpm-global", pkgDir, undefined, allWritable([pkgDir, parentDir, nm], isWritableFn), "pnpm global install");
+    return loc("pnpm-global", "pnpm global install", pkgDir, writable(nm));
   }
   if (!normalized.includes("/node_modules/") || existsFn(p.join(pkgDir, ".git"))) {
-    return loc("local", pkgDir, undefined, false, "source checkout or linked package");
+    return loc("local", "source checkout or linked package", pkgDir);
   }
-  const npm = npmPrefixFor(pkgDir, options.packageName, platform, binName, existsFn);
-  if (npm !== undefined) {
-    const binDir = platform === "win32" ? npm.prefix : p.join(npm.prefix, "bin");
-    return loc(
-      "npm-global",
-      pkgDir,
-      npm.prefix,
-      allWritable([pkgDir, parentDir, npm.nodeModules, binDir], isWritableFn),
-      `npm global install under ${npm.prefix}`,
-    );
+  if (nm !== undefined && !existsFn(p.join(p.dirname(nm), "package.json"))) {
+    const parent = p.dirname(nm);
+    const winShims = [`${binName}.cmd`, `${binName}.ps1`, binName, "npm.cmd", "npm"];
+    const prefix =
+      platform === "win32"
+        ? p.basename(parent).toLowerCase() === "npm" || winShims.some((s) => existsFn(p.join(parent, s)))
+          ? parent
+          : undefined
+        : p.basename(parent) === "lib"
+          ? p.dirname(parent)
+          : undefined;
+    if (prefix !== undefined) {
+      return loc("npm-global", `npm global install under ${prefix}`, pkgDir, writable(nm, platform === "win32" ? prefix : p.join(prefix, "bin")), prefix);
+    }
   }
-  return loc("local", pkgDir, undefined, false, "project-local node_modules install");
+  return loc("local", "project-local node_modules install", pkgDir);
 }
 
 export function resolveInstalledVersion(
@@ -295,67 +261,53 @@ export function resolveInstalledVersion(
   return fallbackPackageDirectory === undefined ? undefined : readPackageVersion(fallbackPackageDirectory, platform);
 }
 
-const MANUAL_PREFIX: Readonly<Record<InstallKind, string>> = {
-  "npm-global": "npm install -g",
-  "pnpm-global": "pnpm add -g",
-  "yarn-global": "yarn global add",
-  "bun-global": "bun add -g",
-  volta: "volta install",
-  npx: "npm install -g",
-  local: "npm install -g",
-  unknown: "npm install -g",
-};
+const MANUAL_OVERRIDES: ReadonlyMap<InstallKind, string> = new Map([
+  ["pnpm-global", "pnpm add -g"],
+  ["yarn-global", "yarn global add"],
+  ["bun-global", "bun add -g"],
+  ["volta", "volta install"],
+]);
 
-export function manualInstallCommand(kind: InstallKind, packageName: string, version: string): string {
-  return `${MANUAL_PREFIX[kind]} ${packageName}@${version}`;
-}
+export const manualInstallCommand = (kind: InstallKind, packageName: string, version: string): string =>
+  `${MANUAL_OVERRIDES.get(kind) ?? "npm install -g"} ${packageName}@${version}`;
 
 export function buildInstallCommand(options: BuildInstallCommandOptions): InstallCommand | undefined {
+  const { location, packageName, version, registryUrl } = options;
   const platform = options.platform ?? process.platform;
   const p = pathFor(platform);
   const execPath = options.execPath ?? process.execPath;
   const existsFn = options.exists ?? existsSync;
-  const spec = `${options.packageName}@${options.version}`;
-  const { registryUrl } = options;
-  const display = manualInstallCommand(options.location.kind, options.packageName, options.version);
+  const spec = `${packageName}@${version}`;
+  const display = manualInstallCommand(location.kind, packageName, version);
+  const cmd = (file: string, args: readonly string[]): InstallCommand => ({ file, args, registryUrl, display });
+  const regFlags = ["--ignore-scripts", "--registry", registryUrl, spec];
 
-  switch (options.location.kind) {
+  switch (location.kind) {
     case "npm-global": {
-      const { prefix } = options.location;
+      const { prefix } = location;
       if (prefix === undefined) {
         return undefined;
       }
       const args = [
-        "install",
-        "--global",
-        "--prefix",
-        prefix,
-        spec,
-        "--registry",
-        registryUrl,
-        "--ignore-scripts",
-        "--no-fund",
-        "--no-audit",
-        "--no-update-notifier",
-        "--loglevel=error",
+        "install", "--global", "--prefix", prefix, spec, "--registry", registryUrl,
+        "--ignore-scripts", "--no-fund", "--no-audit", "--no-update-notifier", "--loglevel=error",
       ];
       if (platform === "win32") {
-        const npmCli = [
-          p.join(p.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js"),
-          p.join(prefix, "node_modules", "npm", "bin", "npm-cli.js"),
-        ].find((c) => existsFn(c));
-        return npmCli === undefined ? undefined : { file: execPath, args: [npmCli, ...args], registryUrl, display };
+        const npmCli = [p.dirname(execPath), prefix]
+          .map((base) => p.join(base, "node_modules", "npm", "bin", "npm-cli.js"))
+          .find((c) => existsFn(c));
+        return npmCli === undefined ? undefined : cmd(execPath, [npmCli, ...args]);
       }
-      return { file: "npm", args, registryUrl, display };
+      return cmd("npm", args);
     }
     case "pnpm-global":
-      return { file: "pnpm", args: ["add", "--global", "--ignore-scripts", "--registry", registryUrl, spec], registryUrl, display };
+      return cmd("pnpm", ["add", "--global", ...regFlags]);
     case "yarn-global":
-      return { file: "yarn", args: ["global", "add", "--ignore-scripts", "--registry", registryUrl, spec], registryUrl, display };
+      return cmd("yarn", ["global", "add", ...regFlags]);
     case "bun-global":
-      return { file: "bun", args: ["add", "--global", "--ignore-scripts", spec], registryUrl, display };
+      return cmd("bun", ["add", "--global", "--ignore-scripts", spec]);
     case "volta":
-      return { file: "volta", args: ["install", spec], registryUrl, display };
+      return cmd("volta", ["install", spec]);
     case "npx":
     case "local":
     case "unknown":
@@ -363,29 +315,28 @@ export function buildInstallCommand(options: BuildInstallCommandOptions): Instal
   }
 }
 
-function copyCleanEnv(env: NodeJS.ProcessEnv, skip?: (key: string) => boolean): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && !key.includes("\0") && !value.includes("\0") && skip?.(key) !== true) {
-      clean[key] = value;
-    }
-  }
-  return clean;
-}
+const copyCleanEnv = (env: NodeJS.ProcessEnv, skip?: (key: string) => boolean): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(env).filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined &&
+        !PROTO_KEYS.has(entry[0]) &&
+        !entry[0].includes("\0") &&
+        !entry[1].includes("\0") &&
+        skip?.(entry[0]) !== true,
+    ),
+  );
 
-export function sanitizeInstallEnv(env: NodeJS.ProcessEnv, registryUrl: string): Record<string, string> {
-  return {
-    ...copyCleanEnv(env, (k) => SOLTASK_ENV_RE.test(k) || NPM_FOOTGUN_RE.test(k)),
-    [ENV_AUTO_UPDATE]: "off",
-    npm_config_ignore_scripts: "true",
-    npm_config_registry: registryUrl,
-  };
-}
+export const sanitizeInstallEnv = (env: NodeJS.ProcessEnv, registryUrl: string): Record<string, string> => ({
+  ...copyCleanEnv(env, (k) => SOLTASK_ENV_RE.test(k) || NPM_FOOTGUN_RE.test(k)),
+  [ENV_AUTO_UPDATE]: "off",
+  npm_config_ignore_scripts: "true",
+  npm_config_registry: registryUrl,
+});
 
 function lastStderrLine(text: string): string | undefined {
-  const lines = text.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const clean = oneLine((lines[i] ?? "").replace(ANSI_CSI_RE, "")).trim();
+  for (const raw of text.split(/\r?\n/).reverse()) {
+    const clean = oneLine(raw.replace(ANSI_CSI_RE, "")).trim();
     if (clean !== "") {
       return truncate(clean, 300);
     }
@@ -414,12 +365,11 @@ export function runInstall(command: InstallCommand, options: RunInstallOptions):
     let settled = false;
     let stderrTail = "";
     const finish = (result: InstallResult): void => {
-      if (settled) {
-        return;
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
       }
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
     };
 
     const timer = setTimeout(() => {
@@ -432,10 +382,7 @@ export function runInstall(command: InstallCommand, options: RunInstallOptions):
     }, timeoutMs);
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderrTail += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      if (stderrTail.length > MAX_STDERR_CHARS) {
-        stderrTail = stderrTail.slice(-MAX_STDERR_CHARS);
-      }
+      stderrTail = (stderrTail + (typeof chunk === "string" ? chunk : chunk.toString("utf8"))).slice(-MAX_STDERR_CHARS);
     });
     child.once("error", (err: Error) => finish({ ok: false, reason: oneLine(errorMessage(err)) }));
     child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
@@ -450,23 +397,22 @@ export function runInstall(command: InstallCommand, options: RunInstallOptions):
   });
 }
 
-export function buildReexecArgv(request: Pick<ReexecRequest, "execArgv" | "binPath" | "args">): string[] {
-  return [...request.execArgv, request.binPath, ...request.args];
-}
+export const buildReexecArgv = (request: Pick<ReexecRequest, "execArgv" | "binPath" | "args">): string[] => [
+  ...request.execArgv,
+  request.binPath,
+  ...request.args,
+];
 
-export function reexecEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
-  return { ...copyCleanEnv(env), [ENV_REEXEC_MARKER]: "1" };
-}
-
-function detectExecve(): ExecveFn | undefined {
-  const fn = (process as { execve?: unknown }).execve;
-  return typeof fn === "function" ? (fn as ExecveFn).bind(process) : undefined;
-}
+export const reexecEnvironment = (env: NodeJS.ProcessEnv): Record<string, string> => ({
+  ...copyCleanEnv(env),
+  [ENV_REEXEC_MARKER]: "1",
+});
 
 export function reexecProcess(request: ReexecRequest, overrides: Partial<ReexecRuntime> = {}): Promise<ReexecResult> {
+  const procExecve = (process as { execve?: unknown }).execve;
   const runtime: ReexecRuntime = {
     platform: overrides.platform ?? process.platform,
-    execve: "execve" in overrides ? overrides.execve : detectExecve(),
+    execve: "execve" in overrides ? overrides.execve : typeof procExecve === "function" ? (procExecve as ExecveFn).bind(process) : undefined,
     spawnImpl: overrides.spawnImpl ?? spawn,
     onSignal: overrides.onSignal ?? ((s, h) => {
       process.on(s, h);
@@ -497,24 +443,22 @@ export function reexecProcess(request: ReexecRequest, overrides: Partial<ReexecR
     }
 
     let detached = false;
-    const forwarders = SIGNALS.map((sig): readonly [NodeJS.Signals, (s: NodeJS.Signals) => void] => {
-      const handler = (s: NodeJS.Signals): void => {
-        try {
-          child.kill(s);
-        } catch {
-          // Ignore child kill failure.
-        }
-      };
-      runtime.onSignal(sig, handler);
-      return [sig, handler];
-    });
-    const detach = (): void => {
-      if (detached) {
-        return;
+    const forward = (s: NodeJS.Signals): void => {
+      try {
+        child.kill(s);
+      } catch {
+        // Ignore child kill failure.
       }
-      detached = true;
-      for (const [sig, handler] of forwarders) {
-        runtime.offSignal(sig, handler);
+    };
+    for (const sig of SIGNALS) {
+      runtime.onSignal(sig, forward);
+    }
+    const detach = (): void => {
+      if (!detached) {
+        detached = true;
+        for (const sig of SIGNALS) {
+          runtime.offSignal(sig, forward);
+        }
       }
     };
 
@@ -524,12 +468,8 @@ export function reexecProcess(request: ReexecRequest, overrides: Partial<ReexecR
     });
     child.once("exit", (code: number | null, signal: NodeJS.Signals | null) => {
       detach();
-      if (signal !== null) {
-        const sigs: Readonly<Record<string, number>> = osConstants.signals;
-        resolve({ exitCode: 128 + (sigs[signal] ?? 0), signal });
-        return;
-      }
-      resolve({ exitCode: code ?? 1 });
+      const sigs: Readonly<Record<string, number>> = osConstants.signals;
+      resolve(signal !== null ? { exitCode: 128 + (sigs[signal] ?? 0), signal } : { exitCode: code ?? 1 });
     });
   });
 }

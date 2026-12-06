@@ -344,11 +344,16 @@ describe("fetchLatestVersion", () => {
       expect(hugePackument.reason).toContain("exceeded");
     }
 
-    // Malformed latest version or invalid JSON fails.
+    // Malformed, v-prefixed, or invalid JSON latest fails.
     const badVersion = await fetchLatestVersion("soltask", "https://registry.example.com", {
       fetchImpl: () => Promise.resolve(jsonResponse({ latest: "not-semver" })),
     });
     expect(badVersion.ok).toBe(false);
+
+    const vPrefixed = await fetchLatestVersion("soltask", "https://registry.example.com", {
+      fetchImpl: () => Promise.resolve(jsonResponse({ latest: "v0.3.0" })),
+    });
+    expect(vPrefixed.ok).toBe(false);
 
     const badJson = await fetchLatestVersion("soltask", "https://registry.example.com", {
       fetchImpl: () => Promise.resolve(new Response("{invalid", { status: 200 })),

@@ -130,6 +130,18 @@ describe("runSelfUpdate (automatic pre-command hook)", () => {
     );
     expect(reexecRes.kind).toBe("skipped");
 
+    // Prototype property names in SOLTASK_AUTO_UPDATE must NOT bypass CI/test gates.
+    for (const protoKey of ["constructor", "__proto__", "toString"]) {
+      const protoRes = await runSelfUpdate(
+        { configPath: fixture.configPath, currentVersion: "0.2.1" },
+        baseRuntime(fixture, {
+          env: { CI: "1", VITEST: "true", NODE_ENV: "test", [ENV_AUTO_UPDATE]: protoKey },
+          fetchImpl,
+        }),
+      );
+      expect(protoRes.kind, protoKey).toBe("skipped");
+    }
+
     expect(fetches).toBe(0);
     expect(existsSync(join(fixture.root, "cfg", "updates"))).toBe(false);
   });
@@ -633,5 +645,47 @@ describe("runManualSelfUpdate, formatSelfUpdateStatusLines, and describeOutcome"
       }),
     );
     expect(winFallback.kind).toBe("notified");
+
+    // Explicit undefined overrides must not clobber runtime defaults (e.g. env).
+    const undefEnvManual = await runManualSelfUpdate(
+      { configPath: fixture.configPath, currentVersion: "0.3.0", checkOnly: true },
+      baseRuntime(fixture, {
+        env: undefined,
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.0" }), { status: 200 })),
+      }),
+    );
+    expect(undefEnvManual.outcome).toEqual({ kind: "current", latest: "0.3.0" });
+
+    // ENOTDIR (<configDir>/updates is a regular file) must not crash runManualSelfUpdate.
+    const blockerCfg = join(fixture.root, "enotdir-cfg", "config.json");
+    mkdirSync(join(fixture.root, "enotdir-cfg"), { recursive: true });
+    writeFileSync(join(fixture.root, "enotdir-cfg", "updates"), "file-blocking-dir");
+    const enotdirReport = await runManualSelfUpdate(
+      { configPath: blockerCfg, currentVersion: "0.3.0" },
+      baseRuntime(fixture, {
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.0" }), { status: 200 })),
+      }),
+    );
+    expect(enotdirReport.outcome).toEqual({ kind: "current", latest: "0.3.0" });
+
+    // Hand-edited invalid or v-prefixed cached latest in soltask.json is ignored in favor of a live registry check.
+    const dirtyCfg = join(fixture.root, "dirty-cache", "config.json");
+    const dirtyState = updateStatePath(dirtyCfg);
+    for (const badCached of ["not-semver", "v0.3.0"]) {
+      writeUpdateState(dirtyState, { version: 1, checkedAt: now.toISOString(), latest: badCached });
+      let dirtyFetches = 0;
+      const dirtyRes = await runSelfUpdate(
+        { configPath: dirtyCfg, currentVersion: "0.3.0" },
+        baseRuntime(fixture, {
+          now: () => new Date(now.getTime() + 60_000),
+          fetchImpl: () => {
+            dirtyFetches += 1;
+            return Promise.resolve(new Response(JSON.stringify({ latest: "0.3.0" }), { status: 200 }));
+          },
+        }),
+      );
+      expect(dirtyFetches, badCached).toBe(1);
+      expect(dirtyRes, badCached).toEqual({ kind: "current", latest: "0.3.0" });
+    }
   });
 });

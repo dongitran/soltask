@@ -124,6 +124,12 @@ describe("readUpdateState, writeUpdateState, and clearFailure", () => {
     // Oversized (> 64 KiB) returns EMPTY_UPDATE_STATE.
     writeFileSync(statePath, JSON.stringify({ version: 1, latest: "0.3.0", pad: "x".repeat(MAX_UPDATE_STATE_BYTES + 10) }));
     expect(readUpdateState(statePath)).toEqual(EMPTY_UPDATE_STATE);
+
+    // ENOTDIR: when <configDir>/updates is a regular file, readUpdateState tolerates it instead of throwing.
+    const blockerCfg = join(root, "blocker", "config.json");
+    mkdirSync(join(root, "blocker"), { recursive: true });
+    writeFileSync(join(root, "blocker", "updates"), "not-a-directory");
+    expect(readUpdateState(updateStatePath(blockerCfg))).toEqual(EMPTY_UPDATE_STATE);
   });
 
   it("refuses symlinks on configDir, updatesDir, and statePath for both read and write", () => {
@@ -258,6 +264,14 @@ describe("acquireUpdateLock", () => {
     const emptyReclaim = acquireUpdateLock(lockPath, now, { staleMs: 100 });
     expect(emptyReclaim).toBeDefined();
     emptyReclaim!.release();
+
+    // Empty lockfile with far-future mtime (backward clock jump) is also reclaimed.
+    writeFileSync(lockPath, "");
+    const futureMtime = new Date(now.getTime() + 1_000);
+    utimesSync(lockPath, futureMtime, futureMtime);
+    const futureEmptyReclaim = acquireUpdateLock(lockPath, now, { staleMs: 100 });
+    expect(futureEmptyReclaim).toBeDefined();
+    futureEmptyReclaim!.release();
   });
 
   it("refuses symlinked lockfiles or parent directories and tolerates Windows EPERM/EBUSY and rename races", () => {

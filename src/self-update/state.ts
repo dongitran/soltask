@@ -49,7 +49,7 @@ export const UPDATES_DIRECTORY_NAME = "updates";
 export const DEFAULT_LOCK_STALE_MS = 10 * 60_000;
 export const MAX_UPDATE_STATE_BYTES = 64 * 1024;
 const FRESH_EMPTY_GRACE_MS = 200;
-const STATE_STRING_KEYS = ["checkedAt", "latest", "lastFailureAt", "lastFailureReason", "notifiedVersion", "notifiedAt"] as const;
+const STATE_KEYS = ["checkedAt", "latest", "lastFailureAt", "lastFailureReason", "notifiedVersion", "notifiedAt"] as const;
 
 export function updateStatePath(configPath: string, cwd: string = process.cwd()): string {
   return join(dirname(resolve(cwd, configPath)), UPDATES_DIRECTORY_NAME, "soltask.json");
@@ -59,10 +59,10 @@ export function updateLockPath(statePath: string): string {
   return statePath.toLowerCase().endsWith(".json") ? `${statePath.slice(0, -5)}.lock` : `${statePath}.lock`;
 }
 
-function linkedInChain(filePath: string): string | undefined {
-  const dir = dirname(filePath);
-  return [dirname(dir), dir, filePath].find((p) => tryLstat(p)?.isSymbolicLink() === true);
-}
+const linkedInChain = (p: string): string | undefined => {
+  const dir = dirname(p);
+  return [dirname(dir), dir, p].find((c) => tryLstat(c)?.isSymbolicLink() === true);
+};
 
 function prepareUpdatesDir(filePath: string): string | undefined {
   const linked = linkedInChain(filePath);
@@ -75,36 +75,31 @@ function prepareUpdatesDir(filePath: string): string | undefined {
 }
 
 export function readUpdateState(statePath: string): UpdateState {
-  if (linkedInChain(statePath) !== undefined) {
-    return EMPTY_UPDATE_STATE;
-  }
-  const raw = readBoundedUtf8(statePath, MAX_UPDATE_STATE_BYTES, true);
-  if (raw === undefined) {
-    return EMPTY_UPDATE_STATE;
-  }
   try {
+    if (linkedInChain(statePath) !== undefined) {
+      return EMPTY_UPDATE_STATE;
+    }
+    const raw = readBoundedUtf8(statePath, MAX_UPDATE_STATE_BYTES, true);
+    if (raw === undefined) {
+      return EMPTY_UPDATE_STATE;
+    }
     const parsed: unknown = JSON.parse(raw);
     if (!isObject(parsed) || parsed["version"] !== 1) {
       return EMPTY_UPDATE_STATE;
     }
     const state: Record<string, unknown> = { version: 1 };
-    for (const key of STATE_STRING_KEYS) {
+    for (const key of STATE_KEYS) {
       if (typeof parsed[key] === "string") {
         state[key] = parsed[key];
       }
     }
-    const attempt = parsed["lastInstall"];
-    if (
-      isObject(attempt) &&
-      typeof attempt["version"] === "string" &&
-      typeof attempt["at"] === "string" &&
-      typeof attempt["ok"] === "boolean"
-    ) {
+    const att = parsed["lastInstall"];
+    if (isObject(att) && typeof att["version"] === "string" && typeof att["at"] === "string" && typeof att["ok"] === "boolean") {
       state["lastInstall"] = {
-        version: attempt["version"],
-        at: attempt["at"],
-        ok: attempt["ok"],
-        ...(typeof attempt["reason"] === "string" ? { reason: attempt["reason"] } : {}),
+        version: att["version"],
+        at: att["at"],
+        ok: att["ok"],
+        ...(typeof att["reason"] === "string" ? { reason: att["reason"] } : {}),
       };
     }
     return state as unknown as UpdateState;
@@ -152,27 +147,27 @@ function lockStatus(
   }
   const meta = readLockMeta(lockPath);
   if (meta === null) {
-    return nowMs - stats.mtimeMs >= Math.max(staleMs, FRESH_EMPTY_GRACE_MS) ? "stale" : "live";
+    return Math.abs(nowMs - stats.mtimeMs) >= Math.max(staleMs, FRESH_EMPTY_GRACE_MS) ? "stale" : "live";
   }
   const createdAt = typeof meta.createdAt === "number" && Number.isFinite(meta.createdAt) ? meta.createdAt : stats.mtimeMs;
   if (Math.abs(nowMs - createdAt) >= staleMs) {
     return "stale";
   }
-  const deadLocal =
-    meta.host === localHost &&
+  return meta.host === localHost &&
     typeof meta.pid === "number" &&
     Number.isInteger(meta.pid) &&
     meta.pid > 0 &&
     meta.pid !== process.pid &&
-    !pidAlive(meta.pid);
-  return deadLocal ? "stale" : "live";
+    !pidAlive(meta.pid)
+    ? "stale"
+    : "live";
 }
 
 function ignoreErr(fn: () => void): void {
   try {
     fn();
   } catch {
-    // Best-effort filesystem cleanup.
+    // Best-effort cleanup.
   }
 }
 
@@ -236,8 +231,8 @@ export function acquireUpdateLock(lockPath: string, now: Date, options: AcquireL
         return undefined;
       }
       ignoreErr(() => fsOps.unlinkSync(reclaim));
-      res = tryCreate();
-    } else if (status === "missing") {
+    }
+    if (status === "stale" || status === "missing") {
       res = tryCreate();
     }
   }

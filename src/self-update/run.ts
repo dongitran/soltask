@@ -18,6 +18,7 @@ import {
 import {
   ENV_AUTO_UPDATE,
   ENV_UPDATE_DEBUG,
+  isCanonicalSemver,
   isNewerRelease,
   isTruthyFlag,
   parsePolicy,
@@ -26,7 +27,7 @@ import {
   type InstallLocation,
   type PolicyDecision,
 } from "./policy.js";
-import { DEFAULT_CHECK_TIMEOUT_MS, fetchLatestVersion, readUserNpmrc, resolveRegistryUrl, type LatestVersionResult } from "./registry.js";
+import { DEFAULT_CHECK_TIMEOUT_MS, fetchLatestVersion, readUserNpmrc, resolveRegistryUrl } from "./registry.js";
 import {
   acquireUpdateLock,
   clearFailure,
@@ -115,28 +116,30 @@ interface ResolvedRuntime extends SelfUpdateRuntime {
   readonly emitDebug: (line: string) => void;
 }
 
-function buildRuntime(options: SelfUpdateOptions, overrides: Partial<SelfUpdateRuntime> = {}): ResolvedRuntime {
+function buildRuntime(options: SelfUpdateOptions, o: Partial<SelfUpdateRuntime> = {}): ResolvedRuntime {
   const binName = options.binName ?? PROGRAM;
-  const env = overrides.env ?? process.env;
+  const env = o.env ?? process.env;
   const rawNotice = options.notice ?? ((line: string) => errOut(`${binName}: ${line}`));
   const rawDebug = options.debug ?? ((line: string) => errOut(`${binName}: [self-update] ${line}`));
-
   return {
     env,
-    binPath: process.argv[1] ?? "",
-    args: process.argv.slice(2),
-    execPath: process.execPath,
-    execArgv: process.execArgv,
-    platform: process.platform,
-    homeDirectory: homedir(),
-    hostname: osHostname,
-    now: () => new Date(),
-    fetchImpl: fetch,
-    spawnImpl: spawn,
-    reexecImpl: reexecProcess,
-    checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
-    installTimeoutMs: DEFAULT_INSTALL_TIMEOUT_MS,
-    ...overrides,
+    binPath: o.binPath ?? process.argv[1] ?? "",
+    args: o.args ?? process.argv.slice(2),
+    execPath: o.execPath ?? process.execPath,
+    execArgv: o.execArgv ?? process.execArgv,
+    platform: o.platform ?? process.platform,
+    homeDirectory: o.homeDirectory ?? homedir(),
+    hostname: o.hostname ?? osHostname,
+    now: o.now ?? (() => new Date()),
+    fetchImpl: o.fetchImpl ?? fetch,
+    spawnImpl: o.spawnImpl ?? spawn,
+    reexecImpl: o.reexecImpl ?? reexecProcess,
+    checkTimeoutMs: o.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS,
+    installTimeoutMs: o.installTimeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS,
+    realpath: o.realpath,
+    isWritable: o.isWritable,
+    exists: o.exists,
+    isProcessAlive: o.isProcessAlive,
     packageName: options.packageName ?? PROGRAM,
     installed: options.currentVersion ?? VERSION,
     binName,
@@ -151,40 +154,32 @@ function withinWindow(iso: string | undefined, nowMs: number, windowMs: number):
     return false;
   }
   const ts = Date.parse(iso);
-  const elapsed = nowMs - ts;
-  return Number.isFinite(ts) && elapsed >= 0 && elapsed < windowMs;
+  return Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < windowMs;
 }
 
-function saveState(statePath: string, state: UpdateState, emitDebug: (line: string) => void): void {
+function saveState(statePath: string, state: UpdateState, rt: ResolvedRuntime): void {
   try {
     writeUpdateState(statePath, state);
   } catch (err) {
-    emitDebug(`could not persist update state: ${errorMessage(err)}`);
+    rt.emitDebug(`could not persist update state: ${errorMessage(err)}`);
   }
 }
 
-const resolveReg = (rt: ResolvedRuntime): string => resolveRegistryUrl(rt.env, readUserNpmrc(rt.homeDirectory));
+const skipOutcome = (rt: ResolvedRuntime, reason: string): SelfUpdateOutcome => {
+  rt.emitDebug(reason);
+  return { kind: "skipped", reason };
+};
 
-const checkLatest = (rt: ResolvedRuntime, registryUrl: string): Promise<LatestVersionResult> =>
+const regFor = (rt: ResolvedRuntime): string => resolveRegistryUrl(rt.env, readUserNpmrc(rt.homeDirectory));
+
+const fetchReg = (rt: ResolvedRuntime, registryUrl: string): ReturnType<typeof fetchLatestVersion> =>
   fetchLatestVersion(rt.packageName, registryUrl, {
     fetchImpl: rt.fetchImpl,
     timeoutMs: rt.checkTimeoutMs,
     userAgent: `${rt.packageName}/${rt.installed}`,
   });
 
-const detectLoc = (rt: ResolvedRuntime): InstallLocation =>
-  detectInstallLocation({
-    binPath: rt.binPath,
-    packageName: rt.packageName,
-    binName: rt.binName,
-    platform: rt.platform,
-    env: rt.env,
-    realpath: rt.realpath,
-    isWritable: rt.isWritable,
-    exists: rt.exists,
-  });
-
-const buildCmd = (rt: ResolvedRuntime, location: InstallLocation, version: string, registryUrl: string): InstallCommand | undefined =>
+const cmdFor = (rt: ResolvedRuntime, location: InstallLocation, version: string, registryUrl: string): InstallCommand | undefined =>
   buildInstallCommand({
     location,
     packageName: rt.packageName,
@@ -193,12 +188,10 @@ const buildCmd = (rt: ResolvedRuntime, location: InstallLocation, version: strin
     execPath: rt.execPath,
     platform: rt.platform,
     exists: rt.exists,
-    realpath: rt.realpath,
   });
 
-function saveCheckFailure(statePath: string, state: UpdateState, now: Date, reason: string, rt: ResolvedRuntime): void {
-  saveState(statePath, { ...state, lastFailureAt: now.toISOString(), lastFailureReason: oneLine(reason) }, rt.emitDebug);
-}
+const recordCheckFail = (statePath: string, state: UpdateState, now: Date, reason: string, rt: ResolvedRuntime): void =>
+  saveState(statePath, { ...state, lastFailureAt: now.toISOString(), lastFailureReason: oneLine(reason) }, rt);
 
 async function installLatest(
   rt: ResolvedRuntime,
@@ -207,21 +200,18 @@ async function installLatest(
   state: UpdateState,
   latest: string,
   installCmd: InstallCommand,
-  manualCommand: string,
   now: Date,
   reexec: boolean,
 ): Promise<SelfUpdateOutcome> {
-  const lock = acquireUpdateLock(updateLockPath(statePath), now, {
-    hostname: rt.hostname(),
-    isProcessAlive: rt.isProcessAlive,
-  });
+  const manualCommand = installCmd.display;
+  const lock = acquireUpdateLock(updateLockPath(statePath), now, { hostname: rt.hostname(), isProcessAlive: rt.isProcessAlive });
   if (lock === undefined) {
-    rt.emitDebug("another update lock is currently held");
-    return { kind: "skipped", reason: "another update is already in progress" };
+    return skipOutcome(rt, "another update is already in progress");
   }
 
-  const recordFail = (reason: string): SelfUpdateOutcome => {
-    saveState(statePath, { ...state, lastInstall: { version: latest, at: now.toISOString(), ok: false, reason: oneLine(reason) } }, rt.emitDebug);
+  const at = now.toISOString();
+  const failInstall = (reason: string): SelfUpdateOutcome => {
+    saveState(statePath, { ...state, lastInstall: { version: latest, at, ok: false, reason: oneLine(reason) } }, rt);
     rt.emitNotice(`update to ${latest} failed (${reason}); run: ${manualCommand}`);
     return { kind: "failed", latest, reason, manualCommand };
   };
@@ -230,15 +220,13 @@ async function installLatest(
     rt.emitNotice(`updating ${rt.packageName} ${rt.installed} -> ${latest}...`);
     const res = await runInstall(installCmd, { env: rt.env, timeoutMs: rt.installTimeoutMs, spawnImpl: rt.spawnImpl });
     if (!res.ok) {
-      return recordFail(res.reason);
+      return failInstall(res.reason);
     }
     const verified = resolveInstalledVersion(rt.binPath, location.packageDirectory, rt.packageName, rt.realpath, rt.platform);
     if (verified !== latest) {
-      return recordFail(
-        verified === undefined ? "installed version could not be verified" : `expected ${latest} after install, found ${verified}`,
-      );
+      return failInstall(verified === undefined ? "installed version could not be verified" : `expected ${latest} after install, found ${verified}`);
     }
-    saveState(statePath, { ...state, lastInstall: { version: latest, at: now.toISOString(), ok: true } }, rt.emitDebug);
+    saveState(statePath, { ...state, lastInstall: { version: latest, at, ok: true } }, rt);
     rt.emitNotice(`updated ${rt.packageName} ${rt.installed} -> ${latest}`);
   } finally {
     lock.release();
@@ -246,13 +234,7 @@ async function installLatest(
 
   if (reexec) {
     try {
-      const re = await rt.reexecImpl({
-        execPath: rt.execPath,
-        execArgv: rt.execArgv,
-        binPath: rt.binPath,
-        args: rt.args,
-        env: rt.env,
-      });
+      const re = await rt.reexecImpl({ execPath: rt.execPath, execArgv: rt.execArgv, binPath: rt.binPath, args: rt.args, env: rt.env });
       return { kind: "updated", from: rt.installed, to: latest, exitCode: re.exitCode };
     } catch (err) {
       rt.emitDebug(`re-exec failed (${errorMessage(err)}); continuing in current process`);
@@ -260,6 +242,10 @@ async function installLatest(
   }
   return { kind: "updated", from: rt.installed, to: latest };
 }
+
+const emitAvailable = (rt: ResolvedRuntime, latest: string, cmd: string): void => {
+  rt.emitNotice(`update available (${rt.installed} -> ${latest}); run: ${cmd}`);
+};
 
 function notifyDedup(
   rt: ResolvedRuntime,
@@ -271,11 +257,10 @@ function notifyDedup(
   now: Date,
 ): SelfUpdateOutcome {
   if (state.notifiedVersion === latest && withinWindow(state.notifiedAt, now.getTime(), NOTIFY_INTERVAL_MS)) {
-    rt.emitDebug(`already notified about ${latest}`);
-    return { kind: "skipped", reason: `already notified about ${latest}` };
+    return skipOutcome(rt, `already notified about ${latest}`);
   }
-  rt.emitNotice(`update available (${rt.installed} -> ${latest}); run: ${manualCommand}`);
-  saveState(statePath, { ...state, notifiedVersion: latest, notifiedAt: now.toISOString() }, rt.emitDebug);
+  emitAvailable(rt, latest, manualCommand);
+  saveState(statePath, { ...state, notifiedVersion: latest, notifiedAt: now.toISOString() }, rt);
   return { kind: "notified", latest, reason, manualCommand };
 }
 
@@ -290,7 +275,7 @@ export async function runSelfUpdate(
       rt.emitDebug(`ignoring invalid ${ENV_AUTO_UPDATE} value`);
     }
 
-    const location = detectLoc(rt);
+    const location = detectInstallLocation(rt);
     const decision = resolveUpdatePolicy({
       env: rt.env,
       location,
@@ -300,8 +285,7 @@ export async function runSelfUpdate(
       dryRun: options.dryRun,
     });
     if (decision.policy === "off") {
-      rt.emitDebug(`skipped: ${decision.reason}`);
-      return { kind: "skipped", reason: decision.reason };
+      return skipOutcome(rt, decision.reason);
     }
 
     const now = rt.now();
@@ -310,28 +294,27 @@ export async function runSelfUpdate(
     let state = readUpdateState(statePath);
 
     if (withinWindow(state.lastFailureAt, nowMs, FAILURE_BACKOFF_MS)) {
-      rt.emitDebug("recent registry check failed; waiting for backoff");
-      return { kind: "skipped", reason: "recent registry check failed; waiting for backoff" };
+      return skipOutcome(rt, "recent registry check failed; waiting for backoff");
     }
 
     const intervalMs = resolveCheckIntervalMs(rt.env);
     let latest: string;
     let registryUrl: string | undefined;
 
-    if (intervalMs > 0 && state.latest !== undefined && withinWindow(state.checkedAt, nowMs, intervalMs)) {
-      latest = state.latest;
+    if (intervalMs > 0 && state.latest !== undefined && isCanonicalSemver(state.latest) && withinWindow(state.checkedAt, nowMs, intervalMs)) {
+      latest = state.latest.trim();
       rt.emitDebug(`using cached latest version ${latest}`);
     } else {
-      registryUrl = resolveReg(rt);
-      const checked = await checkLatest(rt, registryUrl);
+      registryUrl = regFor(rt);
+      const checked = await fetchReg(rt, registryUrl);
       if (!checked.ok) {
-        saveCheckFailure(statePath, state, now, checked.reason, rt);
+        recordCheckFail(statePath, state, now, checked.reason, rt);
         rt.emitDebug(`registry check failed: ${checked.reason}`);
         return { kind: "failed", latest: undefined, reason: checked.reason };
       }
       latest = checked.latest;
       state = { ...clearFailure(state), checkedAt: now.toISOString(), latest };
-      saveState(statePath, state, rt.emitDebug);
+      saveState(statePath, state, rt);
     }
 
     if (!isNewerRelease(latest, rt.installed)) {
@@ -348,15 +331,13 @@ export async function runSelfUpdate(
       state.lastInstall.version === latest &&
       withinWindow(state.lastInstall.at, nowMs, INSTALL_RETRY_BACKOFF_MS)
     ) {
-      rt.emitDebug(`previous install of ${latest} failed recently; skipping retry`);
-      return { kind: "skipped", reason: `previous install of ${latest} failed recently` };
+      return skipOutcome(rt, `previous install of ${latest} failed recently`);
     }
 
-    const installCmd = buildCmd(rt, location, latest, registryUrl ?? resolveReg(rt));
-    if (installCmd === undefined) {
-      return notifyDedup(rt, statePath, state, latest, "no supported installer command available", manualCommand, now);
-    }
-    return await installLatest(rt, location, statePath, state, latest, installCmd, manualCommand, now, true);
+    const installCmd = cmdFor(rt, location, latest, registryUrl ?? regFor(rt));
+    return installCmd === undefined
+      ? notifyDedup(rt, statePath, state, latest, "no supported installer command available", manualCommand, now)
+      : await installLatest(rt, location, statePath, state, latest, installCmd, now, true);
   } catch (err) {
     return { kind: "skipped", reason: `unexpected error: ${oneLine(errorMessage(err))}` };
   }
@@ -367,32 +348,28 @@ export async function runManualSelfUpdate(
   overrides: Partial<SelfUpdateRuntime> = {},
 ): Promise<ManualSelfUpdateReport> {
   const rt = buildRuntime(options, overrides);
-  const mode: ManualSelfUpdateReport["mode"] =
-    options.checkOnly === true ? "check" : options.dryRun === true ? "dry-run" : "install";
-  const location = detectLoc(rt);
-  const registryUrl = resolveReg(rt);
+  const mode: ManualSelfUpdateReport["mode"] = options.checkOnly === true ? "check" : options.dryRun === true ? "dry-run" : "install";
+  const location = detectInstallLocation(rt);
+  const registryUrl = regFor(rt);
   const statePath = updateStatePath(options.configPath, rt.cwd);
-  const displayPolicy = resolveUpdatePolicy({ env: rt.env, location });
   const manualDecision = resolveUpdatePolicy({ env: rt.env, location, manual: true });
+  const checked = await fetchReg(rt, registryUrl);
 
-  const checked = await checkLatest(rt, registryUrl);
   const latest = checked.ok ? checked.latest : undefined;
-  const checkError = checked.ok ? undefined : checked.reason;
   const updateAvailable = latest !== undefined && isNewerRelease(latest, rt.installed);
-  const builtCmd = updateAvailable && manualDecision.policy === "on" ? buildCmd(rt, location, latest, registryUrl) : undefined;
-  const manualCommand = updateAvailable ? manualInstallCommand(location.kind, rt.packageName, latest) : undefined;
-  const installCommand = builtCmd?.display ?? manualCommand;
+  const builtCmd = updateAvailable && manualDecision.policy === "on" ? cmdFor(rt, location, latest, registryUrl) : undefined;
+  const manualCmd = updateAvailable ? manualInstallCommand(location.kind, rt.packageName, latest) : undefined;
+  const installCommand = builtCmd?.display ?? manualCmd;
   const wouldInstall = updateAvailable && manualDecision.policy === "on" && builtCmd !== undefined;
-
   const status: SelfUpdateStatus = {
     packageName: rt.packageName,
     installed: rt.installed,
     location,
-    policy: displayPolicy,
+    policy: resolveUpdatePolicy({ env: rt.env, location }),
     registryUrl,
     statePath,
     latest,
-    checkError,
+    checkError: checked.ok ? undefined : checked.reason,
   };
   const report = (outcome: SelfUpdateOutcome): ManualSelfUpdateReport => ({
     status,
@@ -403,62 +380,52 @@ export async function runManualSelfUpdate(
     outcome,
   });
 
-  const live = mode === "install";
-  const now = live ? rt.now() : undefined;
-  const liveState = live ? readUpdateState(statePath) : undefined;
-
+  const live = mode === "install" ? { now: rt.now(), state: readUpdateState(statePath) } : undefined;
   if (!checked.ok) {
-    if (now !== undefined && liveState !== undefined) {
-      saveCheckFailure(statePath, liveState, now, checked.reason, rt);
+    if (live !== undefined) {
+      recordCheckFail(statePath, live.state, live.now, checked.reason, rt);
     }
     return report({ kind: "failed", latest: undefined, reason: checked.reason });
   }
 
-  let nextState = liveState;
-  if (now !== undefined && liveState !== undefined) {
-    nextState = { ...clearFailure(liveState), checkedAt: now.toISOString(), latest: checked.latest };
-    saveState(statePath, nextState, rt.emitDebug);
+  let nextState = live?.state;
+  if (live !== undefined) {
+    nextState = { ...clearFailure(live.state), checkedAt: live.now.toISOString(), latest: checked.latest };
+    saveState(statePath, nextState, rt);
   }
-
-  if (!updateAvailable) {
+  if (!updateAvailable || manualCmd === undefined) {
     return report({ kind: "current", latest: checked.latest });
   }
   if (manualDecision.policy === "off") {
     return report({ kind: "skipped", reason: manualDecision.reason });
   }
-  const fallback = manualCommand ?? manualInstallCommand(location.kind, rt.packageName, checked.latest);
   if (manualDecision.policy === "notify" || builtCmd === undefined) {
     const reason = manualDecision.policy === "notify" ? manualDecision.reason : "no supported installer command available";
-    if (live) {
-      rt.emitNotice(`update available (${rt.installed} -> ${checked.latest}); run: ${fallback}`);
+    if (live !== undefined) {
+      emitAvailable(rt, checked.latest, manualCmd);
     }
-    return report({ kind: "notified", latest: checked.latest, reason, manualCommand: fallback });
+    return report({ kind: "notified", latest: checked.latest, reason, manualCommand: manualCmd });
   }
-  if (now === undefined || nextState === undefined) {
-    return report({
-      kind: "notified",
-      latest: checked.latest,
-      reason: mode === "check" ? "update available" : "dry-run preview",
-      manualCommand: builtCmd.display,
-    });
+  if (live === undefined || nextState === undefined) {
+    return report({ kind: "notified", latest: checked.latest, reason: mode === "check" ? "update available" : "dry-run preview", manualCommand: builtCmd.display });
   }
-  return report(await installLatest(rt, location, statePath, nextState, checked.latest, builtCmd, fallback, now, false));
+  return report(await installLatest(rt, location, statePath, nextState, checked.latest, builtCmd, live.now, false));
 }
 
 export function formatSelfUpdateStatusLines(status: SelfUpdateStatus): string[] {
-  const latestText =
-    status.latest ?? (status.checkError !== undefined ? `unknown (${oneLine(status.checkError)})` : "unknown");
+  const { location } = status;
+  const latestText = status.latest ?? (status.checkError !== undefined ? `unknown (${oneLine(status.checkError)})` : "unknown");
   const installText =
-    status.location.packageDirectory !== undefined
-      ? `${status.location.kind} ${oneLine(status.location.packageDirectory)}`
-      : `${status.location.kind} (${oneLine(status.location.detail)})`;
+    location.packageDirectory !== undefined
+      ? `${location.kind} ${oneLine(location.packageDirectory)}`
+      : `${location.kind} (${oneLine(location.detail)})`;
   return [
     `package=${status.packageName}`,
     `installed=${status.installed}`,
     `latest=${latestText}`,
     `policy=${status.policy.policy} (${oneLine(status.policy.reason)})`,
     `install=${installText}`,
-    `writable=${status.location.writable ? "yes" : "no"}`,
+    `writable=${location.writable ? "yes" : "no"}`,
     `registry=${status.registryUrl}`,
     `state=${oneLine(status.statePath)}`,
   ];

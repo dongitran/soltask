@@ -140,7 +140,7 @@ describe("self-update policy parsing and interval", () => {
     for (const raw of ["off", "0", "false", "no", "never", "disabled"]) {
       expect(parsePolicy(raw), raw).toBe("off");
     }
-    for (const raw of [undefined, "", "   ", "maybe", "2"]) {
+    for (const raw of [undefined, "", "   ", "maybe", "2", "constructor", "__proto__", "toString", "valueOf"]) {
       expect(parsePolicy(raw), String(raw)).toBeUndefined();
     }
   });
@@ -355,6 +355,17 @@ describe("resolveUpdatePolicy precedence", () => {
       reason: "the install directory is not writable by this user",
       explicit: true,
     });
+  });
+
+  it("ignores prototype property names in SOLTASK_AUTO_UPDATE and preserves CI and test gates", () => {
+    for (const bad of ["constructor", "__proto__", "toString"]) {
+      const decision = resolveUpdatePolicy({
+        env: { CI: "1", VITEST: "true", NODE_ENV: "test", [ENV_AUTO_UPDATE]: bad },
+        location: location(),
+      });
+      expect(decision.policy, bad).toBe("off");
+      expect(decision.explicit, bad).toBe(false);
+    }
   });
 
   it("ignores invalid SOLTASK_AUTO_UPDATE values and supports manual mode override of CI/off", () => {

@@ -117,6 +117,17 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const parsed = JSON.parse(jsonRes.stdout) as { communities: Array<{ id: string; status: string; channels: unknown[] }> };
       expect(parsed.communities).toHaveLength(2);
       expect(parsed.communities[0]).toMatchObject({ id: "team", status: "live" });
+
+      // Live fields: lastReconcileAt renders RECONCILED column and myRole renders MY ROLE column in --channels
+      const teamComm = fake.state.communities.find((c) => c.id === "team")!;
+      teamComm.lastReconcileAt = 1_700_000_000;
+      teamComm.channels[0]!.myRole = "admin";
+      const liveFieldsRes = await run(["communities", "--channels"], sandbox);
+      expect(liveFieldsRes.code).toBe(EXIT_OK);
+      expect(liveFieldsRes.stdout).toContain("RECONCILED");
+      expect(liveFieldsRes.stdout).toContain("2023-11-14 22:13:20Z");
+      expect(liveFieldsRes.stdout).toContain("MY ROLE");
+      expect(liveFieldsRes.stdout).toContain("admin");
     });
 
     it("warns on non-live communities in text mode, honors --wait-live, and handles empty communities", async () => {
@@ -276,7 +287,18 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(allText.stdout).toContain("discovery");
       expect(allText.stdout).toContain("requirement");
       expect(allText.stdout).toContain("fixrun");
+      expect(allText.stdout).toContain("remediation");
+      expect(allText.stdout).toContain("incident");
       expect(allText.stdout).toContain("Outcome:");
+
+      // Built-in monitoring templates (remediation, incident) exit 0 offline
+      const singleRem = await run(["templates", "remediation", "--json"], sandbox);
+      expect(singleRem.code).toBe(EXIT_OK);
+      expect(JSON.parse(singleRem.stdout)).toMatchObject({ template: { id: "remediation", channel: "monitoring" } });
+
+      const singleInc = await run(["templates", "incident"], sandbox);
+      expect(singleInc.code).toBe(EXIT_OK);
+      expect(singleInc.stdout).toContain("Incident (incident)");
 
       const singleBrainstorm = await run(["templates", "brainstorm"], sandbox);
       expect(singleBrainstorm.code).toBe(EXIT_OK);
@@ -295,8 +317,15 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         template: { id: "canon", channel: "canon", entry: "canon-lead" },
       });
 
-      const unknown = await run(["templates", "not-a-template"], sandbox);
-      expect(unknown.code).toBe(EXIT_VALIDATION);
+      // Unknown valid slug degrades gracefully offline (exit 0), while invalid slug syntax fails EXIT_VALIDATION
+      const customOffline = await run(["templates", "custom-workflow", "--json"], sandbox);
+      expect(customOffline.code).toBe(EXIT_OK);
+      expect(JSON.parse(customOffline.stdout)).toMatchObject({
+        template: { id: "custom-workflow", known: false },
+      });
+
+      const invalidSlug = await run(["templates", "bad/slug"], sandbox);
+      expect(invalidSlug.code).toBe(EXIT_VALIDATION);
     });
 
     it("annotates availability when --check or explicit --community is passed", async () => {
@@ -346,6 +375,20 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const envById = new Map(envDoc.templates.map((t) => [t.id, t.available]));
       expect(envById.get("brainstorm")).toBe(true);
       expect(envById.get("plan")).toBe(false);
+
+      // Unknown valid slug with --check inspects live tasks on the server gracefully
+      addTask(fake, {
+        key: "TM-90",
+        root: "90".repeat(32),
+        template: "deploy_audit",
+        stage: "verify",
+        stageLabel: "Verify",
+      });
+      const customChecked = await run(["templates", "deploy_audit", "--check", "-c", "team", "--json"], sandbox);
+      expect(customChecked.code).toBe(EXIT_OK);
+      expect(JSON.parse(customChecked.stdout)).toMatchObject({
+        template: { id: "deploy_audit", known: false, source: "server", available: true, task_count: 1 },
+      });
     });
   });
 
@@ -472,15 +515,26 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const sortSince = await run(["list", "--community", "team", "--sort", "since", "--json"], sandbox);
       expect((JSON.parse(sortSince.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "TM-1", "TM-2"]);
 
-      // --limit and --compact
+      // --limit and --compact (with returned & truncated signals and human footer)
       const limited = await run(["list", "--community", "team", "--sort", "key", "--limit", "2", "--compact", "--json"], sandbox);
       expect(limited.code).toBe(EXIT_OK);
-      const limitedDoc = JSON.parse(limited.stdout) as { tasks: Array<Record<string, unknown>>; total: number };
+      const limitedDoc = JSON.parse(limited.stdout) as {
+        tasks: Array<Record<string, unknown>>;
+        total: number;
+        returned: number;
+        truncated: boolean;
+      };
       expect(limitedDoc.tasks).toHaveLength(2);
       expect(limitedDoc.total).toBe(3);
+      expect(limitedDoc.returned).toBe(2);
+      expect(limitedDoc.truncated).toBe(true);
       expect(Object.keys(limitedDoc.tasks[0] ?? {}).sort()).toEqual(
         ["col", "community", "forMe", "key", "last", "priority", "reason", "stage", "title"],
       );
+
+      const limitedText = await run(["list", "--community", "team", "--limit", "2"], sandbox);
+      expect(limitedText.code).toBe(EXIT_OK);
+      expect(limitedText.stdout).toContain("Showing 2 of 3 tasks.");
 
       const compactText = await run(["list", "--compact"], sandbox);
       expect(compactText.code).toBe(EXIT_OK);
@@ -518,6 +572,8 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         stage: "card",
         stageLabel: "Approval gate",
         forMe: true,
+        active: [],
+        participants: ["machine-agent", TEST_AGENT_LEAD_PUBKEY],
         labels: ["sre", "incident"],
         reason: {
           type: "approve",
@@ -543,6 +599,12 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
 
       const byActiveAgent = await run(["list", "--community", "team", "--q", "Brainstorm Lead", "--json"], sandbox);
       expect((JSON.parse(byActiveAgent.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      // Live participants search matches both IDs and resolved display names even when active is empty
+      const byParticipantName = await run(["list", "--community", "team", "--q", "Machine Agent", "--json"], sandbox);
+      expect((JSON.parse(byParticipantName.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-30"]);
+      const byParticipantLead = await run(["list", "--community", "team", "--q", "Agent Lead", "--json"], sandbox);
+      expect((JSON.parse(byParticipantLead.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key).sort()).toEqual(["TM-2", "TM-30"]);
 
       // Custom server template slug (`remediation`, `incident`) accepted
       const byCustomTpl = await run(["list", "--template", "remediation,incident", "--json"], sandbox);
@@ -594,31 +656,34 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       await signIn(fake, sandbox);
       const now = Math.floor(Date.now() / 1000);
 
-      const reasons: Array<{ key: string; type: ReasonType; forMe: boolean; atOffset: number; expectedCmd: string }> = [
-        { key: "TM-10", type: "answer", forMe: true, atOffset: 900, expectedCmd: 'soltask answer TM-10 --text "<reply>"' },
-        { key: "TM-11", type: "publish", forMe: true, atOffset: 500, expectedCmd: "soltask publish TM-11" },
-        {
-          key: "TM-12",
-          type: "decide",
-          forMe: false,
-          atOffset: 800,
-          expectedCmd: 'soltask decide TM-12 <accepted|rejected|done> --reason "<reason>"',
-        },
-        { key: "TM-13", type: "nudge", forMe: false, atOffset: 700, expectedCmd: "soltask nudge TM-13" },
-        { key: "TM-14", type: "retry", forMe: false, atOffset: 600, expectedCmd: "soltask retry TM-14" },
-        { key: "TM-15", type: "unblock", forMe: false, atOffset: 400, expectedCmd: 'soltask unblock TM-15 --text "<what you did>"' },
+      const reasons: Array<{
+        key: string;
+        type: ReasonType;
+        forMe: boolean;
+        atOffset: number;
+        template?: string;
+        forWho?: string[];
+        by?: string;
+      }> = [
+        { key: "TM-10", type: "answer", forMe: true, atOffset: 900 },
+        { key: "TM-11", type: "publish", forMe: true, atOffset: 500 },
+        { key: "TM-12", type: "decide", forMe: false, atOffset: 800, template: "discovery", forWho: ["*"] },
+        { key: "TM-13", type: "nudge", forMe: false, atOffset: 700 },
+        { key: "TM-14", type: "retry", forMe: false, atOffset: 600 },
+        { key: "TM-15", type: "unblock", forMe: false, atOffset: 400 },
       ];
       reasons.forEach((item, idx) => {
         const reason: TaskReason = {
           type: item.type,
           label: `Need ${item.type}`,
           at: now - item.atOffset,
-          by: TEST_AGENT_BRAINSTORM_PUBKEY,
-          forWho: item.forMe ? [TEST_PUBKEY] : [TEST_OTHER_PUBKEY],
+          by: item.by ?? TEST_AGENT_BRAINSTORM_PUBKEY,
+          forWho: item.forWho ?? (item.forMe ? [TEST_PUBKEY] : [TEST_OTHER_PUBKEY]),
         };
         addTask(fake, {
           key: item.key,
           root: `${String(idx + 40).padStart(2, "0")}`.repeat(32),
+          ...(item.template === undefined ? {} : { template: item.template }),
           col: "needs",
           reason,
           forMe: item.forMe,
@@ -657,7 +722,8 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         "soltask -c team retry TM-14",
         null,
       ]);
-      expect(doc.waiting_on_others[0]?.waiting_on).toEqual(["Reviewer One"]);
+      expect(doc.waiting_on_others[0]?.waiting_on).toEqual(["*"]);
+      expect(doc.waiting_on_others[1]?.waiting_on).toEqual(["Reviewer One"]);
       expect(doc.total).toBe(7);
 
       // Quota-locked retry & HIGH risk badge in inbox
@@ -701,13 +767,29 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(forMeOnly.stdout).toContain("For you (3)");
       expect(forMeOnly.stdout).not.toContain("Waiting on others");
 
-      // --limit caps total returned items
+      // --limit caps returned items while reporting pre-limit total and truncation metadata
       const limited = await run(["inbox", "--limit", "4", "--json"], sandbox);
       expect(limited.code).toBe(EXIT_OK);
-      const limDoc = JSON.parse(limited.stdout) as { for_me: unknown[]; waiting_on_others: unknown[]; total: number };
+      const limDoc = JSON.parse(limited.stdout) as {
+        for_me: unknown[];
+        waiting_on_others: unknown[];
+        total: number;
+        returned: number;
+        total_for_me: number;
+        total_waiting: number;
+        truncated: boolean;
+      };
       expect(limDoc.for_me).toHaveLength(3);
       expect(limDoc.waiting_on_others).toHaveLength(1);
-      expect(limDoc.total).toBe(4);
+      expect(limDoc.total).toBe(7);
+      expect(limDoc.returned).toBe(4);
+      expect(limDoc.total_for_me).toBe(3);
+      expect(limDoc.total_waiting).toBe(4);
+      expect(limDoc.truncated).toBe(true);
+
+      const limitedText = await run(["inbox", "--limit", "4"], sandbox);
+      expect(limitedText.code).toBe(EXIT_OK);
+      expect(limitedText.stdout).toContain("Showing 4 of 7 inbox tasks.");
 
       expect((await run(["inbox", "--limit", "-5"], sandbox)).code).toBe(EXIT_VALIDATION);
 
@@ -716,6 +798,104 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const empty = await run(["inbox"], sandbox);
       expect(empty.code).toBe(EXIT_OK);
       expect(empty.stdout).toContain("Inbox is clear.");
+    });
+
+    it("matches live ActionPanel next_command rules for remediation/incident decide, restricted decide, and machine unblock", async () => {
+      await signIn(fake, sandbox);
+      fake.state.tasks.clear();
+      const now = Math.floor(Date.now() / 1000);
+
+      // 1. remediation decide (forMe=true, non-wildcard) -> soltask resolve
+      addTask(fake, {
+        key: "TM-50",
+        root: "50".repeat(32),
+        template: "remediation",
+        col: "needs",
+        forMe: true,
+        since: now - 500,
+        reason: { type: "decide", label: "Partial remediation", at: now - 500, by: "machine-agent", forWho: [TEST_PUBKEY] },
+      });
+      // 2. incident decide (forMe=false, non-wildcard) -> null (not eligible!)
+      addTask(fake, {
+        key: "TM-51",
+        root: "51".repeat(32),
+        template: "incident",
+        col: "needs",
+        forMe: false,
+        since: now - 400,
+        reason: { type: "decide", label: "Acknowledge P1", at: now - 400, by: "machine-agent", forWho: [TEST_OTHER_PUBKEY] },
+      });
+      // 3. remediation unblock by machine agent (forMe=true) -> soltask resolve
+      addTask(fake, {
+        key: "TM-52",
+        root: "52".repeat(32),
+        template: "remediation",
+        col: "needs",
+        forMe: true,
+        since: now - 300,
+        reason: { type: "unblock", label: "CI blocked", at: now - 300, by: TEST_MACHINE_PUBKEY, forWho: [TEST_PUBKEY] },
+      });
+      // 4. brainstorm unblock by machine agent (forMe=true) -> soltask reply
+      addTask(fake, {
+        key: "TM-53",
+        root: "53".repeat(32),
+        template: "brainstorm",
+        col: "needs",
+        forMe: true,
+        since: now - 200,
+        reason: { type: "unblock", label: "Gate error", at: now - 200, by: "machine-agent", forWho: [TEST_PUBKEY] },
+      });
+      // 5. discovery decide (forMe=true, non-wildcard) -> soltask decide
+      addTask(fake, {
+        key: "TM-54",
+        root: "54".repeat(32),
+        template: "discovery",
+        col: "needs",
+        forMe: true,
+        since: now - 100,
+        reason: { type: "decide", label: "Proposal", at: now - 100, by: "brainstorm-lead", forWho: [TEST_PUBKEY] },
+      });
+
+      const res = await run(["inbox", "-c", "team", "--json"], sandbox);
+      expect(res.code).toBe(EXIT_OK);
+      const doc = JSON.parse(res.stdout) as {
+        for_me: Array<{ key: string; next_command: string | null }>;
+        waiting_on_others: Array<{ key: string; next_command: string | null }>;
+      };
+      expect(doc.for_me.map((t) => [t.key, t.next_command])).toEqual([
+        ["TM-50", "soltask resolve TM-50"],
+        ["TM-52", "soltask resolve TM-52"],
+        ["TM-53", 'soltask reply TM-53 --text "<note>"'],
+        ["TM-54", 'soltask decide TM-54 <accepted|rejected|done> --reason "<reason>"'],
+      ]);
+      expect(doc.waiting_on_others.map((t) => [t.key, t.next_command])).toEqual([["TM-51", null]]);
+
+      // show also uses the same ActionPanel next_command rules with resolved agents
+      const showRem = await run(["show", "-c", "team", "TM-50", "--json"], sandbox);
+      expect(showRem.code).toBe(EXIT_OK);
+      expect((JSON.parse(showRem.stdout) as { next_command: string | null }).next_command).toBe("soltask resolve TM-50");
+
+      const showMachineUnblock = await run(["show", "-c", "team", "TM-53", "--json"], sandbox);
+      expect(showMachineUnblock.code).toBe(EXIT_OK);
+      expect((JSON.parse(showMachineUnblock.stdout) as { next_command: string | null }).next_command).toBe(
+        'soltask reply TM-53 --text "<note>"',
+      );
+
+      // Untrusted shell metacharacters in task.key are POSIX single-quoted in next_command
+      addTask(fake, {
+        key: "TM-55; id #",
+        root: "55".repeat(32),
+        template: "brainstorm",
+        col: "needs",
+        forMe: true,
+        since: now - 50,
+        reason: { type: "approve", label: "Approve", at: now - 50, by: "machine-agent", forWho: [TEST_PUBKEY], cardId: "22".repeat(32) },
+      });
+      const quotedInbox = await run(["inbox", "--for-me", "--json"], sandbox);
+      expect(quotedInbox.code).toBe(EXIT_OK);
+      const quotedItems = (JSON.parse(quotedInbox.stdout) as { for_me: Array<{ key: string; next_command: string | null }> }).for_me;
+      const hostileRow = quotedItems.find((item) => item.key === "TM-55; id #");
+      expect(hostileRow?.next_command).toBe("soltask -c team approve 'TM-55; id #'");
     });
   });
 
@@ -838,6 +1018,86 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect((await run(["show"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["show", "TM-999"], sandbox)).code).toBe(EXIT_RUNTIME);
     });
+
+    it("renders live fields (items, participants, plural links, liveness, Opened by, reason.eventId) and strips monitor comments in text mode", async () => {
+      await signIn(fake, sandbox);
+      const now = Math.floor(Date.now() / 1000);
+      const remRoot = "b1".repeat(32);
+      addTask(
+        fake,
+        {
+          key: "TM-70",
+          root: remRoot,
+          template: "remediation",
+          title: "Security scans failing",
+          requester: null,
+          col: "needs",
+          stage: "card",
+          stageLabel: "Partial remediation",
+          forMe: true,
+          active: [],
+          participants: ["machine-agent", "brainstorm-lead"],
+          liveness: "quiet (12m)",
+          links: {
+            mr: "!1114",
+            mrs: ["!1114", "!1115"],
+            pipeline: "#901",
+            pipelines: ["#901", "#902"],
+          },
+          items: [
+            { id: "i1", label: "MR !1114", status: "blocked", detail: "Draft", url: "https://git.example.com/mr/1114", settled: false },
+            { id: "i2", label: "MR !1115", status: "merged", detail: "PASS", settled: true },
+          ],
+          reason: {
+            type: "decide",
+            label: "Partial remediation",
+            at: now - 60,
+            by: "machine-agent",
+            forWho: [TEST_PUBKEY],
+            eventId: remRoot,
+          },
+        },
+        [
+          {
+            id: remRoot,
+            pubkey: TEST_MACHINE_PUBKEY,
+            created_at: now - 120,
+            kind: 9,
+            tags: [["h", "ch-brainstorm"]],
+            content: "Alert fired for pipeline\n<!-- monitor fp=70a67c99befc kind=event sev=P2 -->",
+            sig: "0".repeat(128),
+          },
+        ],
+      );
+
+      const textRes = await run(["show", "-c", "team", "TM-70"], sandbox);
+      expect(textRes.code).toBe(EXIT_OK);
+      expect(textRes.stdout).toContain("Opened by: Machine Agent");
+      expect(textRes.stdout).not.toContain("Requester: -");
+      expect(textRes.stdout).toContain("Participants: Machine Agent, Brainstorm Lead");
+      expect(textRes.stdout).toContain("MRs: !1114, !1115");
+      expect(textRes.stdout).toContain("Pipelines: #901, #902");
+      expect(textRes.stdout).not.toContain("Links: mr=");
+      expect(textRes.stdout).toContain("Liveness: quiet (12m)");
+      expect(textRes.stdout).toContain("Items (1/2 settled):");
+      expect(textRes.stdout).toContain("[blocked] MR !1114");
+      expect(textRes.stdout).toContain("https://git.example.com/mr/1114");
+      expect(textRes.stdout).toContain("[merged] MR !1115");
+      expect(textRes.stdout).toContain(`eventId=${remRoot}`);
+      expect(textRes.stdout).toContain("Alert fired for pipeline");
+      expect(textRes.stdout).not.toContain("<!-- monitor");
+
+      // --raw and --json preserve the HTML monitor comment verbatim
+      const rawText = await run(["show", "-c", "team", "TM-70", "--raw"], sandbox);
+      expect(rawText.code).toBe(EXIT_OK);
+      expect(rawText.stdout).toContain("<!-- monitor fp=70a67c99befc kind=event sev=P2 -->");
+
+      const jsonRes = await run(["show", "-c", "team", "TM-70", "--json"], sandbox);
+      expect(jsonRes.code).toBe(EXIT_OK);
+      const doc = JSON.parse(jsonRes.stdout) as { events: Array<{ content: string }>; task: { items?: unknown[] } };
+      expect(doc.events[0]?.content).toContain("<!-- monitor fp=70a67c99befc kind=event sev=P2 -->");
+      expect(doc.task.items).toHaveLength(2);
+    });
   });
 
   describe("agents", () => {
@@ -918,14 +1178,25 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(jsonRes.code).toBe(EXIT_OK);
       const doc = JSON.parse(jsonRes.stdout) as {
         items: Array<{ community: string; author_name: string; task: { key: string } }>;
+        returned: number;
+        truncated: boolean;
       };
       expect(doc.items).toHaveLength(2);
+      expect(doc.returned).toBe(2);
+      expect(doc.truncated).toBe(false);
       expect(doc.items[0]).toMatchObject({ community: "ops", author_name: "Plan Agent", task: { key: "OPS-1" } });
       expect(doc.items[1]).toMatchObject({ community: "team", author_name: "Machine Agent", task: { key: "TM-1" } });
 
       const limited = await run(["activity", "--limit", "1", "--json"], sandbox);
       expect(limited.code).toBe(EXIT_OK);
-      expect((JSON.parse(limited.stdout) as { items: unknown[] }).items).toHaveLength(1);
+      const limitedActDoc = JSON.parse(limited.stdout) as { items: unknown[]; returned: number; truncated: boolean };
+      expect(limitedActDoc.items).toHaveLength(1);
+      expect(limitedActDoc.returned).toBe(1);
+      expect(limitedActDoc.truncated).toBe(true);
+
+      const limitedActText = await run(["activity", "--limit", "1"], sandbox);
+      expect(limitedActText.code).toBe(EXIT_OK);
+      expect(limitedActText.stdout).toContain("Showing 1 activity item");
 
       const textRes = await run(["activity"], sandbox);
       expect(textRes.code).toBe(EXIT_OK);

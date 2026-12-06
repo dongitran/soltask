@@ -28,10 +28,34 @@ describe("client pure helpers", () => {
     expect(parseSetCookie(headers)).toEqual({ name: "task_board_session_3000", value: "sid_abc", cleared: false });
     expect(parseSetCookie(headers, "other")).toEqual({ name: "other", value: "1", cleared: false });
 
-    const combined = [
-      "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, task_board_session_80=sid_xyz; Path=/",
-    ];
-    expect(parseSetCookie(combined)).toEqual({ name: "task_board_session_80", value: "sid_xyz", cleared: false });
+    // Legacy single-string get("set-cookie") fallback splits comma-joined headers without breaking Expires dates or `expires=` in cookie values
+    const legacyCombined = {
+      get: (name: string) =>
+        name.toLowerCase() === "set-cookie"
+          ? "a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/, task_board_session_80=sid_xyz; Path=/"
+          : null,
+    } as unknown as Headers;
+    expect(parseSetCookie(legacyCombined)).toEqual({ name: "task_board_session_80", value: "sid_xyz", cleared: false });
+
+    const legacyValueWithExpires = {
+      get: (name: string) =>
+        name.toLowerCase() === "set-cookie"
+          ? "foo=myexpires=1, task_board_session_80=real_tok; Path=/"
+          : null,
+    } as unknown as Headers;
+    expect(parseSetCookie(legacyValueWithExpires)).toEqual({
+      name: "task_board_session_80",
+      value: "real_tok",
+      cleared: false,
+    });
+
+    // Individual headers from getSetCookie() or string[] are NEVER re-split (a comma in value is rejected by RFC 6265 instead of silently truncated)
+    const commaHeaders = new Headers();
+    commaHeaders.append("set-cookie", "task_board_session_80=part1,foo=part2; Path=/");
+    expect(parseSetCookie(commaHeaders)).toBeNull();
+    expect(parseSetCookie(["task_board_session_80=part1,foo=part2; Path=/"])).toBeNull();
+
+    // Max-Age <= 0 (0, 00, -1) and past Expires (compared against response Date or referenceNowMs) mark cleared: true
     expect(parseSetCookie(["task_board_session_80=; Max-Age=0; Path=/"])).toEqual({
       name: "task_board_session_80",
       value: "",
@@ -42,10 +66,63 @@ describe("client pure helpers", () => {
       value: "old",
       cleared: true,
     });
-    // Rejects invalid RFC 9110 cookie names or disallowed header characters in Set-Cookie
+    expect(parseSetCookie(["task_board_session_80=deleted; Max-Age=-1; Path=/"])).toEqual({
+      name: "task_board_session_80",
+      value: "deleted",
+      cleared: true,
+    });
+    expect(parseSetCookie(["task_board_session_80=deleted; Max-Age=00; Path=/"])).toEqual({
+      name: "task_board_session_80",
+      value: "deleted",
+      cleared: true,
+    });
+    expect(parseSetCookie(["task_board_session_80=expired; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"])).toEqual({
+      name: "task_board_session_80",
+      value: "expired",
+      cleared: true,
+    });
+    // Uses response Date header as reference clock for Expires= so client clock skew does not falsely expire short-lived cookies
+    const skewedHeaders = new Headers();
+    skewedHeaders.set("date", "Wed, 01 Jan 2020 00:00:00 GMT");
+    skewedHeaders.append("set-cookie", "task_board_session_80=valid_at_server; Expires=Wed, 01 Jan 2020 01:00:00 GMT; Path=/");
+    expect(parseSetCookie(skewedHeaders)).toEqual({
+      name: "task_board_session_80",
+      value: "valid_at_server",
+      cleared: false,
+    });
+    const expiredAtServer = new Headers();
+    expiredAtServer.set("date", "Wed, 01 Jan 2020 02:00:00 GMT");
+    expiredAtServer.append("set-cookie", "task_board_session_80=old_at_server; Expires=Wed, 01 Jan 2020 01:00:00 GMT; Path=/");
+    expect(parseSetCookie(expiredAtServer)).toEqual({
+      name: "task_board_session_80",
+      value: "old_at_server",
+      cleared: true,
+    });
+
+    // Duplicate Set-Cookie headers follow RFC 6265 last-wins semantics
+    expect(
+      parseSetCookie([
+        "task_board_session_80=; Max-Age=0; Path=/",
+        "task_board_session_80=fresh_tok; Path=/",
+      ]),
+    ).toEqual({ name: "task_board_session_80", value: "fresh_tok", cleared: false });
+    expect(
+      parseSetCookie([
+        "task_board_session_80=stale_tok; Path=/",
+        "task_board_session_80=deleted; Max-Age=-1; Path=/",
+      ]),
+    ).toEqual({ name: "task_board_session_80", value: "deleted", cleared: true });
+
+    // Rejects invalid RFC 9110 cookie names or disallowed RFC 6265 cookie-value characters in Set-Cookie
     expect(parseSetCookie(["bad(name)=val; Path=/"])).toBeNull();
     expect(parseSetCookie(["task_board_session_80=val\r\nInjected: 1; Path=/"])).toBeNull();
     expect(parseSetCookie(["task_board_session_80=val\u00e9; Path=/"])).toBeNull();
+    expect(parseSetCookie(["task_board_session_80=val with space; Path=/"])).toBeNull();
+    expect(parseSetCookie(['task_board_session_80="quoted_ok"; Path=/'])).toEqual({
+      name: "task_board_session_80",
+      value: '"quoted_ok"',
+      cleared: false,
+    });
     // Proxy-safe mid-session renewal: when preferredName is provided, never fall back to unrelated proxy cookies
     expect(parseSetCookie(["__cf_bm=proxy_tok; Path=/", "AWSALB=lb_tok; Path=/"], "task_board_session_3000")).toBeNull();
     expect(
@@ -194,6 +271,16 @@ describe("ApiClient against fake server", () => {
     fake.state.scripted.set("GET /api/me", {
       status: 200,
       headers: { "set-cookie": "__cf_bm=cf_proxy_cookie; Path=/" },
+      body: fake.state.me,
+    });
+    await client.me();
+    expect(renewed).toEqual([]);
+    expect(client.session?.mode === "cookie" ? client.session.cookieValue : "").toBe(prevCookie);
+
+    // Cleared cookie (Max-Age=-1) during 200 must never overwrite the live session cookie with "deleted"
+    fake.state.scripted.set("GET /api/me", {
+      status: 200,
+      headers: { "set-cookie": `${fake.cookieName}=deleted; Max-Age=-1; Path=/` },
       body: fake.state.me,
     });
     await client.me();
@@ -625,6 +712,73 @@ describe("ApiClient against fake server", () => {
     const abortCtl = new AbortController();
     abortCtl.abort();
     await expect(makeErrClient(new Error("aborted")).me(abortCtl.signal)).rejects.toThrow(/was aborted/);
+
+    // 3b. Non-idempotent POST safety: ambiguous errors (500/502/504/timeout/ECONNRESET) are retryable: false,
+    // 429 & 503 stay retryable: true, and 429 is NOT auto-retried unless idempotent: true
+    for (const status of [500, 502, 504]) {
+      fake.state.scripted.set("POST /api/tasks/team/root1/messages", {
+        status,
+        body: { error: "The relay did not answer in time." },
+      });
+      await expect(
+        client.request("POST", "/api/tasks/team/root1/messages", { jsonBody: { text: "hi" } }),
+      ).rejects.toMatchObject({ retryable: false });
+    }
+    for (const status of [429, 503]) {
+      fake.state.scripted.set("POST /api/tasks/team/root1/messages", {
+        status,
+        headers: { "retry-after": "1" },
+        body: { error: "temporarily_unavailable", message: "Busy" },
+      });
+      await expect(
+        client.request("POST", "/api/tasks/team/root1/messages", { jsonBody: { text: "hi" } }),
+      ).rejects.toMatchObject({ retryable: true });
+    }
+    await expect(
+      makeErrClient(timeoutErr).request("POST", "/api/tasks/team/root1/messages", { jsonBody: { text: "hi" } }),
+    ).rejects.toMatchObject({ retryable: false });
+    const resetErr = new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+    await expect(
+      makeErrClient(resetErr).request("POST", "/api/tasks/team/root1/messages", { jsonBody: { text: "hi" } }),
+    ).rejects.toMatchObject({ retryable: false });
+
+    // Non-idempotent POST does NOT auto-retry short 429; idempotent POST (e.g. with draftId) DOES auto-retry and marks 504 retryable
+    let nonIdemPostHits = 0;
+    const post429Fetch: typeof fetch = async () => {
+      nonIdemPostHits += 1;
+      if (nonIdemPostHits === 1) {
+        return new Response(JSON.stringify({ error: "rate_limited", message: "Slow down" }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "0.05" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "ev1" }), {
+        status: 202,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const post429Client = new ApiClient("https://board.example.com", session, {
+      fetchFn: post429Fetch,
+      sleepFn: async () => undefined,
+    });
+    await expect(
+      post429Client.request("POST", "/api/tasks/team/root1/messages", { jsonBody: { text: "once" } }),
+    ).rejects.toMatchObject({ retryable: true });
+    expect(nonIdemPostHits).toBe(1);
+
+    nonIdemPostHits = 0;
+    const idemRes = await post429Client.request<{ id: string }>("POST", "/api/tasks", {
+      jsonBody: { draftId: "draft_0000000001" },
+      idempotent: true,
+    });
+    expect(idemRes.status).toBe(202);
+    expect(nonIdemPostHits).toBe(2);
+    fake.state.scripted.set("POST /api/tasks", { status: 504, body: { error: "timeout" } });
+    await expect(
+      client.request("POST", "/api/tasks", { jsonBody: { draftId: "draft_0000000001" }, idempotent: true }),
+    ).rejects.toMatchObject({ retryable: true });
+    fake.state.scripted.delete("POST /api/tasks");
+    fake.state.scripted.delete("POST /api/tasks/team/root1/messages");
 
     // 4. SSE edge cases: forbidden header, malformed/unknown frames, CRLF + final unterminated frame, null body, stream error
     await expect(async () => {

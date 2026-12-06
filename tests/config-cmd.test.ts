@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EXIT_OK, EXIT_VALIDATION } from "../src/errors.js";
+import { EXIT_AUTH, EXIT_OK, EXIT_VALIDATION } from "../src/errors.js";
 import { TEST_PUBKEY, startFakeServer, type FakeServer } from "./helpers/fake-server.js";
 import { Sandbox, run, signIn } from "./helpers/run-cli.js";
 
@@ -149,7 +149,125 @@ describe("config command (show, set, unset)", () => {
     expect((await run(["config", "set", "community", "bad id"], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["config", "set", "server", ""], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["config", "set", "server", "ftp://board.example.com"], sandbox)).code).toBe(EXIT_VALIDATION);
-    expect((await run(["config", "unset", "server"], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["config", "unset", "unlock"], sandbox)).code).toBe(EXIT_VALIDATION);
+  });
+
+  it("clears saved session and community on server scope change or unset server, while preserving session on same scope", async () => {
+    await signIn(fake, sandbox);
+    await run(["config", "set", "community", "team"], sandbox);
+    const originalCookie = String(sandbox.config()?.["cookie_value"]);
+    const originalUnlock = String(sandbox.config()?.["unlock"]);
+
+    // Same origin + same base path (trailing slash normalization) preserves session and community
+    const sameScope = await run(["config", "set", "server", `${fake.url}/`, "--json"], sandbox);
+    expect(sameScope.code).toBe(EXIT_OK);
+    expect(JSON.parse(sameScope.stdout)).toMatchObject({
+      ok: true,
+      key: "server",
+      value: fake.url,
+      previous: fake.url,
+      session_cleared: false,
+      community_cleared: false,
+    });
+    expect(sandbox.config()?.["cookie_value"]).toBe(originalCookie);
+    expect(sandbox.config()?.["unlock"]).toBe(originalUnlock);
+    expect(sandbox.config()?.["community"]).toBe("team");
+
+    // Different origin dry-run reports session_cleared and community_cleared without mutating config
+    const other = await startFakeServer();
+    try {
+      const drySwitch = await run(["config", "set", "server", other.url, "--dry-run", "--json"], sandbox);
+      expect(drySwitch.code).toBe(EXIT_OK);
+      expect(JSON.parse(drySwitch.stdout)).toMatchObject({
+        ok: true,
+        dry_run: true,
+        action: "config.set",
+        key: "server",
+        value: other.url,
+        previous: fake.url,
+        session_cleared: true,
+        community_cleared: true,
+      });
+      expect(sandbox.config()?.["cookie_value"]).toBe(originalCookie);
+
+      const drySwitchText = await run(["config", "set", "server", other.url, "--dry-run"], sandbox);
+      expect(drySwitchText.code).toBe(EXIT_OK);
+      expect(drySwitchText.stdout).toContain(`Dry run: would clear saved session for ${fake.url}`);
+      expect(drySwitchText.stdout).toContain("Dry run: would clear saved community 'team'");
+
+      // Live switch to different origin strips ALL session fields + community and never leaks creds to other server
+      const switched = await run(["config", "set", "server", other.url], sandbox);
+      expect(switched.code).toBe(EXIT_OK);
+      expect(switched.stdout).toContain(`Cleared saved session for ${fake.url}`);
+      expect(switched.stdout).toContain("soltask login");
+      expect(sandbox.config()).toEqual({ server: other.url });
+
+      const whoamiOther = await run(["whoami"], sandbox);
+      expect(whoamiOther.code).toBe(EXIT_AUTH);
+      expect(other.requests).toHaveLength(0);
+    } finally {
+      await other.close();
+    }
+
+    // Same origin but different normalized base path also clears saved session and community
+    sandbox.writeConfig({
+      server: "https://board.example.com/app-a",
+      community: "alpha",
+      cookie_name: "task_board_session",
+      cookie_value: "sid_app_a",
+      unlock: "u".repeat(43),
+      pubkey: TEST_PUBKEY,
+      saved_at: "2026-01-01T00:00:00Z",
+    });
+    const pathSwitch = await run(["config", "set", "server", "https://board.example.com/app-b", "--json"], sandbox);
+    expect(pathSwitch.code).toBe(EXIT_OK);
+    expect(JSON.parse(pathSwitch.stdout)).toMatchObject({
+      ok: true,
+      key: "server",
+      value: "https://board.example.com/app-b",
+      previous: "https://board.example.com/app-a",
+      session_cleared: true,
+      community_cleared: true,
+    });
+    expect(sandbox.config()).toEqual({ server: "https://board.example.com/app-b" });
+
+    // config unset server dry-run and live clear server, all session fields, and community
+    await signIn(fake, sandbox);
+    await run(["config", "set", "community", "team"], sandbox);
+    const dryUnsetSrv = await run(["config", "unset", "server", "--dry-run", "--json"], sandbox);
+    expect(dryUnsetSrv.code).toBe(EXIT_OK);
+    expect(JSON.parse(dryUnsetSrv.stdout)).toMatchObject({
+      ok: true,
+      dry_run: true,
+      action: "config.unset",
+      key: "server",
+      removed: true,
+      previous: fake.url,
+      session_cleared: true,
+      community_cleared: true,
+    });
+    expect(sandbox.config()?.["server"]).toBe(fake.url);
+
+    const dryUnsetSrvText = await run(["config", "unset", "server", "--dry-run"], sandbox);
+    expect(dryUnsetSrvText.code).toBe(EXIT_OK);
+    expect(dryUnsetSrvText.stdout).toContain("Dry run: would clear saved session");
+    expect(dryUnsetSrvText.stdout).toContain("Dry run: would clear saved community 'team'");
+
+    const unsetSrv = await run(["config", "unset", "server"], sandbox);
+    expect(unsetSrv.code).toBe(EXIT_OK);
+    expect(unsetSrv.stdout).toContain("Unset server");
+    expect(unsetSrv.stdout).toContain("Cleared saved session");
+    expect(sandbox.config()).toEqual({});
+
+    const unsetSrvAgain = await run(["config", "unset", "server", "--json"], sandbox);
+    expect(unsetSrvAgain.code).toBe(EXIT_OK);
+    expect(JSON.parse(unsetSrvAgain.stdout)).toMatchObject({
+      ok: true,
+      key: "server",
+      removed: false,
+      previous: null,
+      session_cleared: false,
+      community_cleared: false,
+    });
   });
 });

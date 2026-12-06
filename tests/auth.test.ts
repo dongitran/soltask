@@ -261,6 +261,20 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       const dirtyOut = await run(["login", "--server", fake.url, "--nsec-stdin"], sandbox, { stdin: TEST_NSEC });
       expect(dirtyOut.code).toBe(EXIT_OK);
       expect(dirtyOut.stdout).not.toContain("\x1b");
+
+      // 8. Strips ANSI escapes from config permission warning in stderr
+      if (process.platform !== "win32") {
+        const ansiDir = join(sandbox.dir, "dir-\x1b[31mRED\x1b[0m");
+        mkdirSync(ansiDir, { mode: 0o777 });
+        chmodSync(ansiDir, 0o777);
+        const ansiCfg = join(ansiDir, "config.json");
+        const ansiLogin = await run(["login", "--config", ansiCfg, "--server", fake.url, "--nsec-stdin"], sandbox, {
+          stdin: TEST_NSEC,
+        });
+        expect(ansiLogin.code).toBe(EXIT_OK);
+        expect(ansiLogin.stderr).toContain("Config permissions are too open");
+        expect(ansiLogin.stderr).not.toContain("\x1b");
+      }
     });
   });
 
@@ -386,6 +400,77 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       expect(envLogout.code).toBe(EXIT_OK);
       expect(envLogout.stdout).toContain("local config left intact");
       expect(sandbox.config()?.["cookie_value"]).toBeDefined();
+    });
+
+    it("re-reads disk config after signOut and signIn so concurrent logins and config edits are not clobbered", async () => {
+      // 1. Slow logout overlapping a concurrent new login + community edit MUST NOT wipe the new session
+      await signIn(fake, sandbox);
+      await run(["config", "set", "community", "old-comm"], sandbox);
+      const oldCfg = sandbox.config()!;
+
+      const concurrentLoginFetch: typeof fetch = async (input, init) => {
+        const res = await fetch(input, init);
+        // Simulate another process changing community and logging into a brand-new session while DELETE /api/session was in flight
+        sandbox.writeConfig({
+          ...oldCfg,
+          community: "new-comm",
+          cookie_value: "brand_new_session_cookie",
+          unlock: "BRAND_NEW_UNLOCK_KEY_43CHARS_00000000000000",
+        });
+        return res;
+      };
+
+      const slowLogout = await run(["logout", "--json"], sandbox, {
+        clientOptions: { fetchFn: concurrentLoginFetch },
+      });
+      expect(slowLogout.code).toBe(EXIT_OK);
+      expect(JSON.parse(slowLogout.stdout)).toMatchObject({
+        ok: true,
+        server_revoked: true,
+        config_cleared: false,
+        note: "A newer session was saved while logging out; local config preserved.",
+      });
+      expect(sandbox.config()).toMatchObject({
+        community: "new-comm",
+        cookie_value: "brand_new_session_cookie",
+        unlock: "BRAND_NEW_UNLOCK_KEY_43CHARS_00000000000000",
+      });
+
+      // 2. Slow logout overlapping only a non-session config edit (community) clears the revoked session while preserving new community
+      await signIn(fake, sandbox);
+      await run(["config", "set", "community", "old-comm"], sandbox);
+      const activeCfg = sandbox.config()!;
+      const concurrentCommunityFetch: typeof fetch = async (input, init) => {
+        const res = await fetch(input, init);
+        sandbox.writeConfig({ ...activeCfg, community: "edited-during-logout" });
+        return res;
+      };
+      const logoutKeepComm = await run(["logout", "--json"], sandbox, {
+        clientOptions: { fetchFn: concurrentCommunityFetch },
+      });
+      expect(logoutKeepComm.code).toBe(EXIT_OK);
+      expect(JSON.parse(logoutKeepComm.stdout)).toMatchObject({
+        ok: true,
+        server_revoked: true,
+        config_cleared: true,
+      });
+      expect(sandbox.config()).toEqual({
+        server: fake.url,
+        community: "edited-during-logout",
+      });
+
+      // 3. Slow login overlapping a concurrent non-session config edit preserves that setting on disk
+      const concurrentLoginConfigFetch: typeof fetch = async (input, init) => {
+        const res = await fetch(input, init);
+        sandbox.writeConfig({ server: fake.url, community: "team" });
+        return res;
+      };
+      const slowLogin = await run(["login", "--server", fake.url, "--nsec-stdin", "--json"], sandbox, {
+        stdin: TEST_NSEC,
+        clientOptions: { fetchFn: concurrentLoginConfigFetch },
+      });
+      expect(slowLogin.code).toBe(EXIT_OK);
+      expect(sandbox.config()?.["community"]).toBe("team");
     });
   });
 

@@ -5,7 +5,6 @@ import {
   HACKATHON_DRAFTER_HINT,
   PRIORITIES,
   TEMPLATES,
-  cardTagsOf,
   composeActionPost,
   createNameResolver,
   hackathonDrafters,
@@ -21,7 +20,6 @@ import type {
   AgentView,
   AgentsResponse,
   CommunityView,
-  NostrEvent,
   PeopleResponse,
   PersonView,
   Priority,
@@ -42,7 +40,7 @@ import {
   parseCreatedTaskResponse,
   type CreatedTaskResponse,
 } from "./create-helpers.js";
-import { fetchCommunities, resolveTaskDetail } from "./resolve-task.js";
+import { fetchCommunities, resolveTaskDetail, resolveTaskTarget } from "./resolve-task.js";
 
 const MAX_TITLE_CHARS = 200;
 const MAX_BODY_CHARS = 60_000;
@@ -291,6 +289,11 @@ function mergeMentions(base: readonly string[], extra: readonly string[]): strin
   return result;
 }
 
+function findAgentByActor(actor: string, agents: readonly AgentView[]): AgentView | undefined {
+  const lower = actor.toLowerCase();
+  return agents.find((agent) => agent.id.toLowerCase() === lower || agent.pubkey?.toLowerCase() === lower);
+}
+
 function resolveTargetReason(
   task: TaskDetailResponse["task"],
   expected: ReasonType,
@@ -298,26 +301,50 @@ function resolveTargetReason(
   agents: readonly AgentView[],
   missingMessage: string,
 ): TaskReason {
-  if (task.state.reason?.type === expected) {
-    return task.state.reason;
-  }
   if (toOpt !== undefined) {
     const agent = resolveAgent(toOpt, agents);
     return syntheticReason(expected, agent.id);
   }
+  if (task.state.reason?.type === expected) {
+    return task.state.reason;
+  }
   throw new CliError(missingMessage, { exitCode: EXIT_CONFLICT });
 }
 
-function resolveCardId(ctx: CommandContext, task: TaskDetailResponse["task"]): string {
+function resolveCardId(ctx: CommandContext, task: TaskDetailResponse["task"], force: boolean): string {
+  const openCard = task.state.reason?.type === "approve" ? task.state.reason.cardId : undefined;
+  const openCardLower = openCard !== undefined && openCard !== "" ? openCard.toLowerCase() : undefined;
   const cardOpt = ctx.opt("card");
   if (cardOpt !== undefined) {
-    return validateHex64("card", cardOpt);
+    const explicitId = validateHex64("card", cardOpt);
+    if (!force && (openCardLower === undefined || explicitId !== openCardLower)) {
+      const detail =
+        openCardLower === undefined
+          ? `Card ${explicitId} is not an open approval card on ${task.key} (no open approval card).`
+          : `Card ${explicitId} does not match the open approval card (${openCardLower}) on ${task.key}.`;
+      const message = `${detail} Pass --force to override.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: {
+          ok: false,
+          error: "card_not_open",
+          message,
+          card: explicitId,
+          ...(openCardLower === undefined ? {} : { open_card: openCardLower }),
+        },
+      });
+    }
+    return explicitId;
   }
-  const reasonCard = task.state.reason?.type === "approve" ? task.state.reason.cardId : undefined;
-  if (reasonCard !== undefined && reasonCard !== "") {
-    return reasonCard;
+  if (openCard !== undefined && openCard !== "") {
+    return openCard;
   }
   throw new CliError(`Task ${task.key} has no open approval card.`, { exitCode: EXIT_CONFLICT });
+}
+
+async function resolveMyPubkey(ctx: CommandContext, client: ApiClient): Promise<string> {
+  const cfgPubkey = client.session?.source === "config" ? nonEmptyString(ctx.config()["pubkey"]) : undefined;
+  return cfgPubkey !== undefined && HEX64.test(cfgPubkey) ? cfgPubkey.toLowerCase() : (await client.me()).pubkey.toLowerCase();
 }
 
 async function checkApprovalEligibility(
@@ -326,20 +353,31 @@ async function checkApprovalEligibility(
   task: TaskDetailResponse["task"],
   explicitCard: string | undefined,
   force: boolean,
-): Promise<void> {
+  mode: "approve" | "reject",
+): Promise<{ alreadyApproved: boolean }> {
+  const hasApprovals = task.state.approvals.length > 0;
+  const computeAlreadyApproved = async (): Promise<boolean> => {
+    if (!hasApprovals) {
+      return false;
+    }
+    const myPubkey = await resolveMyPubkey(ctx, client);
+    return task.state.approvals.some((pk) => pk.toLowerCase() === myPubkey);
+  };
+
   if (explicitCard !== undefined || force) {
-    return;
+    return { alreadyApproved: await computeAlreadyApproved() };
   }
   const approveReason = task.state.reason?.type === "approve" ? task.state.reason : undefined;
   if (approveReason === undefined || task.forMe) {
-    return;
+    return { alreadyApproved: await computeAlreadyApproved() };
   }
-  const cfgPubkey = client.session?.source === "config" ? nonEmptyString(ctx.config()["pubkey"]) : undefined;
-  const myPubkey = cfgPubkey !== undefined && HEX64.test(cfgPubkey) ? cfgPubkey.toLowerCase() : (await client.me()).pubkey.toLowerCase();
+  const alreadyApproved = await computeAlreadyApproved();
+  if (alreadyApproved && mode === "reject") {
+    return { alreadyApproved: true };
+  }
   const { names } = await loadDirectory(client, task.community);
   const waitingOn = approveReason.forWho.map((actor) => names.name(actor));
   const waitingClause = waitingOn.length > 0 ? ` Waiting on: ${waitingOn.join(", ")}.` : "";
-  const alreadyApproved = task.state.approvals.some((pk) => pk.toLowerCase() === myPubkey);
   if (alreadyApproved) {
     const message = `You have already approved task ${task.key}.${waitingClause} Pass --force to override.`;
     throw new CliError(message, {
@@ -522,7 +560,10 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
     });
   }
 
-  const createdRes = await client.request<CreatedTaskResponse>("POST", "/api/tasks", { jsonBody: payload });
+  const createdRes = await client.request<CreatedTaskResponse>("POST", "/api/tasks", {
+    jsonBody: payload,
+    ...(draftId === undefined ? {} : { idempotent: true }),
+  });
   const { root, key } = parseCreatedTaskResponse(createdRes.body);
   const { metaApplied } = await applyCreatedTaskMeta(client, ctx, {
     community: communityView.id,
@@ -701,8 +742,8 @@ export async function cmdApprove(ctx: CommandContext): Promise<number> {
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
-  const cardId = resolveCardId(ctx, task);
-  await checkApprovalEligibility(ctx, client, task, cardOpt, force);
+  const cardId = resolveCardId(ctx, task, force);
+  const { alreadyApproved } = await checkApprovalEligibility(ctx, client, task, cardOpt, force, "approve");
   const approveReason = task.state.reason?.type === "approve" ? task.state.reason : undefined;
   const approvalsCount = task.state.approvals.length;
   const payload = { card: cardId };
@@ -738,6 +779,7 @@ export async function cmdApprove(ctx: CommandContext): Promise<number> {
   const res = await client.request<EventIdResponse>("POST", taskEndpoint(task.community, task.root, "approve"), {
     jsonBody: payload,
   });
+  const afterCount = task.forMe && !alreadyApproved ? approvalsCount + 1 : approvalsCount;
 
   if (g.json) {
     emitJson({
@@ -749,15 +791,16 @@ export async function cmdApprove(ctx: CommandContext): Promise<number> {
       card: cardId,
       ...(approveReason?.level === undefined ? {} : { level: approveReason.level }),
       ...(approveReason?.need === undefined ? {} : { need: approveReason.need }),
-      approvals_count: approvalsCount,
+      approvals_before: approvalsCount,
+      approvals_count: afterCount,
     });
   } else {
     const details = [
       `card ${displayText(cardId)}`,
       ...(approveReason?.level === undefined ? [] : [`risk=${displayText(approveReason.level)}`]),
       ...(approveReason?.need === undefined
-        ? [`approvals=${approvalsCount}`]
-        : [`approvals=${approvalsCount}/${displayText(approveReason.need)}`]),
+        ? [`approvals=${afterCount}`]
+        : [`approvals=${afterCount}/${displayText(approveReason.need)}`]),
       `event ${displayText(res.body.id)}`,
     ];
     out(`Approved ${displayText(task.key)} (${details.join(", ")})`);
@@ -778,8 +821,8 @@ export async function cmdReject(ctx: CommandContext): Promise<number> {
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
-  const cardId = resolveCardId(ctx, task);
-  await checkApprovalEligibility(ctx, client, task, cardOpt, force);
+  const cardId = resolveCardId(ctx, task, force);
+  await checkApprovalEligibility(ctx, client, task, cardOpt, force, "reject");
   const payload = { card: cardId, reason };
 
   if (g.dryRun) {
@@ -1078,6 +1121,27 @@ export async function cmdUnblock(ctx: CommandContext): Promise<number> {
     `Task ${task.key} has no open unblock reason; pass --to <AGENT>.`,
   );
 
+  if (toOpt === undefined) {
+    const targetAgent = findAgentByActor(targetReason.by, agents);
+    if (targetAgent?.kind.toLowerCase() === "machine") {
+      const isMonitoring = task.template === "remediation" || task.template === "incident";
+      const guidance = isMonitoring
+        ? `Use '${PROGRAM} resolve ${task.key}', '${PROGRAM} reply ${task.key} --text "<note>"', or pass --to <LLM_AGENT>.`
+        : `Use '${PROGRAM} reply ${task.key} --text "<note>"' or pass --to <LLM_AGENT>.`;
+      const message = `${targetAgent.name} is a machine agent and cannot be @mentioned. ${guidance}`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: {
+          ok: false,
+          error: "machine_not_mentionable",
+          message,
+          agent: targetAgent.id,
+          key: task.key,
+        },
+      });
+    }
+  }
+
   const composed = composeActionPost("unblocked", task, targetReason, names, text);
   checkComposedMessage(composed.text, composed.unavailable);
   const payload = { text: composed.text, mentions: composed.mentions };
@@ -1111,48 +1175,30 @@ export async function cmdUnblock(ctx: CommandContext): Promise<number> {
   return EXIT_OK;
 }
 
-function selectResolveEvent(task: TaskDetailResponse["task"], events: readonly NostrEvent[], agents: readonly AgentView[]): string {
-  const nonMachineAgentPubkeys = new Set<string>();
-  const allAgentPubkeys = new Set<string>();
-  for (const agent of agents) {
-    if (agent.pubkey !== null) {
-      const pk = agent.pubkey.toLowerCase();
-      allAgentPubkeys.add(pk);
-      if (agent.kind.toLowerCase() !== "machine") {
-        nonMachineAgentPubkeys.add(pk);
-      }
-    }
-  }
-  const rootLower = task.root.toLowerCase();
-  const newestFirst = events
-    .map((ev, index) => ({ ev, index }))
-    .filter(({ ev }) => ev.kind === 9 && ev.id.toLowerCase() !== rootLower && cardTagsOf(ev).length === 0)
-    .sort((a, b) => b.ev.created_at - a.ev.created_at || b.index - a.index)
-    .map(({ ev }) => ev);
-
-  const nonMachineAnswer = newestFirst.find((ev) => nonMachineAgentPubkeys.has(ev.pubkey.toLowerCase()));
-  const anyAgentAnswer = nonMachineAnswer ?? newestFirst.find((ev) => allAgentPubkeys.has(ev.pubkey.toLowerCase()));
-  if (anyAgentAnswer === undefined) {
-    throw new CliError("No agent answer found to resolve; pass --event <EVENT_ID> to override.", {
-      exitCode: EXIT_CONFLICT,
-    });
-  }
-  return anyAgentAnswer.id;
-}
-
-/** `resolve`: marks an answer event as resolved (auto-selecting the newest agent message when `--event` is omitted). */
+/** `resolve`: marks a task thread root (or explicit `--event`) as resolved with a `✅` reaction. */
 export async function cmdResolve(ctx: CommandContext): Promise<number> {
   const { global: g } = ctx;
   const ref = requireTaskRef(ctx);
   const eventOpt = ctx.opt("event");
   const explicitEvent = eventOpt === undefined ? undefined : validateHex64("event", eventOpt);
+  const force = ctx.flag("force");
 
-  const { client, detail } = await loadTaskDetail(ctx, ref);
-  const task = detail.task;
-
+  let client: ApiClient;
+  let task: { key: string; root: string; community: string; col: string };
   let eventId: string;
+
   if (explicitEvent !== undefined) {
-    const matched = detail.events.find((ev) => ev.id.toLowerCase() === explicitEvent);
+    const loaded = await loadTaskDetail(ctx, ref);
+    client = loaded.client;
+    task = loaded.detail.task;
+    if ((task.col === "done" || task.col === "canceled") && !force) {
+      const message = `Task ${task.key} is already ${task.col}. Pass --force to override.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: { ok: false, error: "task_already_closed", message, key: task.key, col: task.col },
+      });
+    }
+    const matched = loaded.detail.events.find((ev) => ev.id.toLowerCase() === explicitEvent);
     if (matched === undefined) {
       throw new CliError(`Event ${explicitEvent} does not belong to task ${task.key}.`, { exitCode: EXIT_VALIDATION });
     }
@@ -1163,8 +1209,17 @@ export async function cmdResolve(ctx: CommandContext): Promise<number> {
     }
     eventId = matched.id;
   } else {
-    const agents = await loadAgents(client, task.community);
-    eventId = selectResolveEvent(task, detail.events, agents);
+    client = ctx.client();
+    const resolved = await resolveTaskTarget(ctx, ref);
+    task = resolved.task;
+    if ((task.col === "done" || task.col === "canceled") && !force) {
+      const message = `Task ${task.key} is already ${task.col}. Pass --force to override.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: { ok: false, error: "task_already_closed", message, key: task.key, col: task.col },
+      });
+    }
+    eventId = task.root;
   }
 
   const payload = { event: eventId };
@@ -1182,7 +1237,7 @@ export async function cmdResolve(ctx: CommandContext): Promise<number> {
         payload,
       });
     } else {
-      out(`Dry run: would resolve ${displayText(task.key)} (answered event ${displayText(eventId)}).`);
+      out(`Dry run: would resolve ${displayText(task.key)} (event ${displayText(eventId)}).`);
     }
     return EXIT_OK;
   }
@@ -1194,7 +1249,7 @@ export async function cmdResolve(ctx: CommandContext): Promise<number> {
   if (g.json) {
     emitJson({ ok: true, id: res.body.id, key: task.key, root: task.root, community: task.community, event: eventId });
   } else {
-    out(`Resolved ${displayText(task.key)} (answered event ${displayText(eventId)}, reaction ${displayText(res.body.id)})`);
+    out(`Resolved ${displayText(task.key)} (event ${displayText(eventId)}, reaction ${displayText(res.body.id)})`);
   }
   return EXIT_OK;
 }
@@ -1341,7 +1396,8 @@ const UNBLOCK_OPTIONS: Readonly<Record<string, OptionSpec>> = {
 };
 
 const RESOLVE_OPTIONS: Readonly<Record<string, OptionSpec>> = {
-  event: { type: "string", placeholder: "EVENT_ID", description: "Explicit 64-hex event ID to mark as the answer" },
+  event: { type: "string", placeholder: "EVENT_ID", description: "Explicit 64-hex message event ID to resolve (default: thread root)" },
+  force: { type: "boolean", description: "Allow resolving a task that is already done or canceled" },
 };
 
 export const actionCommands: readonly CommandSpec[] = [
@@ -1428,8 +1484,8 @@ export const actionCommands: readonly CommandSpec[] = [
   },
   {
     name: "resolve",
-    summary: "Mark a task answer event as resolved",
-    usage: "resolve <TASK_REF> [--event EVENT_ID]",
+    summary: "Mark a task or answer event as resolved",
+    usage: "resolve <TASK_REF> [--event EVENT_ID] [--force]",
     options: RESOLVE_OPTIONS,
     positionals: { min: 1, max: 1 },
     handler: cmdResolve,

@@ -558,6 +558,33 @@ describe("task creation and workflow action commands", () => {
       expect(typeof failDoc["root"]).toBe("string");
       expect(String(failDoc["message"])).toContain("Do NOT re-run");
       expect(String(failDoc["message"])).toContain("soltask meta");
+
+      // Reject Unicode line/paragraph separators and VT/FF/NEL in --title
+      for (const sep of ["\u000b", "\u000c", "\u0085", "\u2028", "\u2029"]) {
+        expect(
+          (await run(["create", "--community", "team", "--kind", "brainstorm", "--title", `Line1${sep}Line2`], sandbox)).code,
+        ).toBe(EXIT_VALIDATION);
+      }
+
+      // PUT /meta failure safely shell-quotes labels with spaces/metacharacters in the recovery hint
+      fake.state.failNextMetaPut = { status: 500, body: { error: "meta_boom" } };
+      const metaQuoted = await run(
+        [
+          "create",
+          "--community",
+          "team",
+          "--kind",
+          "brainstorm",
+          "--title",
+          "Quoted recovery hint",
+          "--label",
+          "needs review",
+          "--json",
+        ],
+        sandbox,
+      );
+      expect(metaQuoted.code).toBe(EXIT_RUNTIME);
+      expect(String(JSON.parse(metaQuoted.stdout)["message"])).toContain("--labels 'needs review'");
     });
   });
 
@@ -833,19 +860,27 @@ describe("task creation and workflow action commands", () => {
       expect(dryText.stdout).toContain("0/2");
       expect(fake.requests.some((r) => r.method === "POST" && r.path.endsWith("/approve"))).toBe(false);
 
-      // Execute directly with empty stdin (zero interactive confirmation!) and surface risk/approvals
+      // Execute directly with empty stdin (zero interactive confirmation!) and surface post-approval count (1/2)
       const textRes = await run(["approve", "TM-1"], sandbox, { stdin: "" });
       expect(textRes.code).toBe(EXIT_OK);
-      expect(textRes.stdout).toMatch(new RegExp(`^Approved TM-1 \\(card ${CARD_1}, risk=HIGH, approvals=0/2, event [0-9a-f]{64}\\)\\n$`));
+      expect(textRes.stdout).toMatch(new RegExp(`^Approved TM-1 \\(card ${CARD_1}, risk=HIGH, approvals=1/2, event [0-9a-f]{64}\\)\\n$`));
       expect(fake.lastRequest("POST", `/api/tasks/team/${ROOT_1}/approve`)?.body).toEqual({ card: CARD_1 });
 
-      // Now TM-1 has no open card -> EXIT_CONFLICT
+      // Now TM-1 has no open card -> EXIT_CONFLICT (including explicit stale --card dry-run without --force)
       const alreadyDone = await run(["approve", "TM-1"], sandbox);
       expect(alreadyDone.code).toBe(EXIT_CONFLICT);
       expect(alreadyDone.stderr).toContain("no open approval card");
 
-      // Re-arm approval card on TM-2 and approve with explicit --card + --json
+      const closedCardDry = await run(["approve", "TM-1", "--card", CARD_1, "--dry-run", "--json"], sandbox);
+      expect(closedCardDry.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(closedCardDry.stdout)).toMatchObject({ ok: false, error: "card_not_open" });
+
+      const closedCardForcedDry = await run(["approve", "TM-1", "--card", CARD_1, "--force", "--dry-run"], sandbox);
+      expect(closedCardForcedDry.code).toBe(EXIT_OK);
+
+      // Re-arm approval card on TM-2 and test mismatched --card rejection vs matching --card + --json
       const card2 = "55".repeat(32);
+      fake.state.tasks.get(`team:${ROOT_2}`)!.summary.forMe = true;
       setTaskReason("team", ROOT_2, {
         type: "approve",
         label: "Approve",
@@ -854,6 +889,10 @@ describe("task creation and workflow action commands", () => {
         forWho: [TEST_PUBKEY],
         cardId: card2,
       });
+      const mismatchedCard = await run(["approve", "TM-2", "--card", "54".repeat(32), "--dry-run", "--json"], sandbox);
+      expect(mismatchedCard.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(mismatchedCard.stdout)).toMatchObject({ ok: false, error: "card_not_open" });
+
       const explicitRes = await run(["approve", "TM-2", "--card", card2.toUpperCase(), "--json"], sandbox);
       expect(explicitRes.code).toBe(EXIT_OK);
       expect(JSON.parse(explicitRes.stdout)).toMatchObject({
@@ -862,6 +901,8 @@ describe("task creation and workflow action commands", () => {
         root: ROOT_2,
         community: "team",
         card: card2,
+        approvals_before: 0,
+        approvals_count: 1,
       });
 
       // Invalid --card -> EXIT_VALIDATION
@@ -892,7 +933,29 @@ describe("task creation and workflow action commands", () => {
       });
       expect(JSON.parse(notEligible.stdout)["message"]).toContain("--force");
 
-      // Already approved -> already_approved
+      // --force by an ineligible user (forMe=false, 0 approvals) MUST NOT increment approvals_count
+      const forcedIneligible = await run(["approve", "TM-2", "--force", "--json"], sandbox);
+      expect(forcedIneligible.code).toBe(EXIT_OK);
+      expect(JSON.parse(forcedIneligible.stdout)).toMatchObject({
+        ok: true,
+        card: card3,
+        level: "HIGH",
+        need: 2,
+        approvals_before: 0,
+        approvals_count: 0,
+      });
+
+      // Re-arm card3 with already-approved user -> already_approved; --force keeps approvals_count=1
+      setTaskReason("team", ROOT_2, {
+        type: "approve",
+        label: "Approve",
+        at: Math.floor(Date.now() / 1000),
+        by: TEST_MACHINE_PUBKEY,
+        forWho: [TEST_OTHER_PUBKEY],
+        cardId: card3,
+        need: 2,
+        level: "HIGH",
+      });
       tm2.state.approvals = [TEST_PUBKEY];
       const alreadyApproved = await run(["approve", "TM-2", "--json"], sandbox);
       expect(alreadyApproved.code).toBe(EXIT_CONFLICT);
@@ -902,7 +965,7 @@ describe("task creation and workflow action commands", () => {
         waiting_on: ["Reviewer One"],
       });
 
-      // --force overrides the eligibility guard and surfaces approvals_count=1, level, need
+      // --force overrides the eligibility guard and keeps approvals_count=1 (does not double-count)
       const forcedApprove = await run(["approve", "TM-2", "--force", "--json"], sandbox);
       expect(forcedApprove.code).toBe(EXIT_OK);
       expect(JSON.parse(forcedApprove.stdout)).toMatchObject({
@@ -910,6 +973,7 @@ describe("task creation and workflow action commands", () => {
         card: card3,
         level: "HIGH",
         need: 2,
+        approvals_before: 1,
         approvals_count: 1,
       });
     });
@@ -990,6 +1054,30 @@ describe("task creation and workflow action commands", () => {
       expect(rejectNotElig.code).toBe(EXIT_CONFLICT);
       expect(JSON.parse(rejectNotElig.stdout)).toMatchObject({ ok: false, error: "not_eligible_approver" });
 
+      // Closed/mismatched --card on reject --dry-run fails EXIT_CONFLICT without --force
+      const rejectClosedCard = await run(
+        ["reject", "TM-2", "--card", "68".repeat(32), "--reason", "Wrong card", "--dry-run", "--json"],
+        sandbox,
+      );
+      expect(rejectClosedCard.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(rejectClosedCard.stdout)).toMatchObject({ ok: false, error: "card_not_open" });
+
+      // HIGH-risk prior approver (already in state.approvals, forMe=false) IS permitted to reject without --force
+      tm2.state.approvals = [TEST_PUBKEY];
+      const rejectPriorApprover = await run(["reject", "TM-2", "--reason", "Found regression after approving", "--json"], sandbox);
+      expect(rejectPriorApprover.code).toBe(EXIT_OK);
+      expect(JSON.parse(rejectPriorApprover.stdout)).toMatchObject({ ok: true, card: card3 });
+
+      // Re-arm ineligible card and test --force override
+      tm2.state.approvals = [];
+      setTaskReason("team", ROOT_2, {
+        type: "approve",
+        label: "Approve",
+        at: Math.floor(Date.now() / 1000),
+        by: TEST_MACHINE_PUBKEY,
+        forWho: [TEST_OTHER_PUBKEY],
+        cardId: card3,
+      });
       const rejectForced = await run(["reject", "TM-2", "--reason", "Override", "--force", "--json"], sandbox);
       expect(rejectForced.code).toBe(EXIT_OK);
     });
@@ -1356,18 +1444,58 @@ describe("task creation and workflow action commands", () => {
       expect((await run(["unblock", "TM-1", "--text", "ệ".repeat(21_845), "--dry-run"], sandbox)).code).toBe(EXIT_VALIDATION);
       fake.state.agents["team"]!.find((a) => a.id === "brainstorm-lead")!.pubkey = null;
       expect((await run(["unblock", "TM-1", "--text", "No key"], sandbox)).code).toBe(EXIT_CONFLICT);
+      fake.state.agents["team"]!.find((a) => a.id === "brainstorm-lead")!.pubkey = TEST_AGENT_BRAINSTORM_PUBKEY;
+
+      // Machine-reported unblock reason refuses @mentioning a machine agent unless --to <LLM_AGENT> is passed
+      const tm1 = fake.state.tasks.get(`team:${ROOT_1}`)!;
+      tm1.summary.template = "remediation";
+      setTaskReason("team", ROOT_1, {
+        type: "unblock",
+        label: "CI blocked",
+        at: Math.floor(Date.now() / 1000) - 10,
+        by: "machine-agent",
+        forWho: [TEST_PUBKEY],
+      });
+      const machineMonitoring = await run(["unblock", "TM-1", "--text", "Fixed pipeline", "--json"], sandbox);
+      expect(machineMonitoring.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(machineMonitoring.stdout)).toMatchObject({
+        ok: false,
+        error: "machine_not_mentionable",
+      });
+      expect(String(JSON.parse(machineMonitoring.stdout)["message"])).toContain("soltask resolve TM-1");
+      expect(String(JSON.parse(machineMonitoring.stdout)["message"])).toContain("soltask reply TM-1");
+
+      // Non-monitoring machine unblock guides to reply or --to
+      tm1.summary.template = "brainstorm";
+      setTaskReason("team", ROOT_1, {
+        type: "unblock",
+        label: "Gate error",
+        at: Math.floor(Date.now() / 1000) - 10,
+        by: TEST_MACHINE_PUBKEY,
+        forWho: [TEST_PUBKEY],
+      });
+      const machineOther = await run(["unblock", "TM-1", "--text", "Retried", "--json"], sandbox);
+      expect(machineOther.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(machineOther.stdout)).toMatchObject({ ok: false, error: "machine_not_mentionable" });
+      expect(String(JSON.parse(machineOther.stdout)["message"])).not.toContain("soltask resolve");
+      expect(String(JSON.parse(machineOther.stdout)["message"])).toContain("soltask reply TM-1");
+
+      // Explicit --to <LLM_AGENT> overrides machine reason.by cleanly
+      const overrideTo = await run(["unblock", "TM-1", "--to", "brainstorm-lead", "--text", "Ready to continue", "--json"], sandbox);
+      expect(overrideTo.code).toBe(EXIT_OK);
+      expect(JSON.parse(overrideTo.stdout)).toMatchObject({
+        ok: true,
+        text: "@Brainstorm Lead Ready to continue",
+        mentions: [TEST_AGENT_BRAINSTORM_PUBKEY],
+      });
     });
   });
 
   describe("resolve", () => {
-    it("strictly prioritizes non-machine agent replies, excludes card events and human/root fallbacks, validates kind-9 on --event, and supports dry-run", async () => {
+    it("defaults to task.root without extra agents/detail GETs, guards closed tasks unless --force, and validates explicit --event", async () => {
       const now = Math.floor(Date.now() / 1000);
       const tm1 = fake.state.tasks.get(`team:${ROOT_1}`)!;
-      // Tag card1 as a real approval-card event so auto-selection MUST exclude it!
-      tm1.events[1]!.tags.push(["save-card", "1"]);
-      // Add an older non-machine agent answer and a newer machine agent non-card note + a newer kind-7 reaction
       const agentAnswerId = "75".repeat(32);
-      const machineNoteId = "76".repeat(32);
       const reactionEv: NostrEvent = {
         id: "77".repeat(32),
         pubkey: TEST_PUBKEY,
@@ -1380,27 +1508,19 @@ describe("task creation and workflow action commands", () => {
       tm1.events.push(
         {
           id: agentAnswerId,
-          pubkey: TEST_AGENT_BRAINSTORM_PUBKEY, // non-machine agent
+          pubkey: TEST_AGENT_BRAINSTORM_PUBKEY,
           created_at: now - 50,
           kind: 9,
           tags: [["h", "ch-brainstorm"], ["e", ROOT_1, "", "reply"]],
           content: "Here is the brainstorm brief answer.",
           sig: "0".repeat(128),
         },
-        {
-          id: machineNoteId,
-          pubkey: TEST_MACHINE_PUBKEY, // machine agent (newer, non-card)
-          created_at: now - 20,
-          kind: 9,
-          tags: [["h", "ch-brainstorm"], ["e", ROOT_1, "", "reply"]],
-          content: "Merged MR !12.",
-          sig: "0".repeat(128),
-        },
         reactionEv,
       );
 
-      // Priority 1: newest non-machine agent kind-9 event beats newer machine agent note and approval card
-      const dryJson = await run(["resolve", "TM-1", "--dry-run", "--json"], sandbox);
+      // Default resolve targets task.root with ZERO /api/agents and ZERO /api/tasks/:c/:root GETs!
+      fake.requests.length = 0;
+      const dryJson = await run(["resolve", "TM-1", "-c", "team", "--dry-run", "--json"], sandbox);
       expect(dryJson.code).toBe(EXIT_OK);
       expect(JSON.parse(dryJson.stdout)).toEqual({
         ok: true,
@@ -1409,69 +1529,70 @@ describe("task creation and workflow action commands", () => {
         key: "TM-1",
         root: ROOT_1,
         community: "team",
-        event: agentAnswerId,
-        payload: { event: agentAnswerId },
+        event: ROOT_1,
+        payload: { event: ROOT_1 },
       });
+      expect(fake.requests.some((r) => r.path === "/api/agents")).toBe(false);
+      expect(fake.requests.some((r) => r.path === `/api/tasks/team/${ROOT_1}`)).toBe(false);
+
       const dryText = await run(["resolve", "TM-1", "--dry-run"], sandbox);
       expect(dryText.code).toBe(EXIT_OK);
       expect(dryText.stdout).toContain("Dry run:");
+      expect(dryText.stdout).toContain(ROOT_1);
 
       const textRes = await run(["resolve", "TM-1"], sandbox);
       expect(textRes.code).toBe(EXIT_OK);
-      expect(textRes.stdout).toMatch(
-        new RegExp(`^Resolved TM-1 \\(answered event ${agentAnswerId}, reaction [0-9a-f]{64}\\)\\n$`),
-      );
-      expect(fake.lastRequest("POST", `/api/tasks/team/${ROOT_1}/resolve`)?.body).toEqual({ event: agentAnswerId });
+      expect(textRes.stdout).toMatch(new RegExp(`^Resolved TM-1 \\(event ${ROOT_1}, reaction [0-9a-f]{64}\\)\\n$`));
+      expect(fake.lastRequest("POST", `/api/tasks/team/${ROOT_1}/resolve`)?.body).toEqual({ event: ROOT_1 });
 
-      // Priority 2: when only machine agent non-card message + card exist, selects machine agent non-card (NOT card!)
-      tm1.events = tm1.events.filter((ev) => ev.id !== agentAnswerId);
-      const tier2Dry = await run(["resolve", "TM-1", "--dry-run", "--json"], sandbox);
-      expect(tier2Dry.code).toBe(EXIT_OK);
-      expect(JSON.parse(tier2Dry.stdout)).toMatchObject({ event: machineNoteId });
+      // Resolving an already-done or canceled task fails EXIT_CONFLICT (task_already_closed) unless --force
+      const alreadyDone = await run(["resolve", "TM-1", "--json"], sandbox);
+      expect(alreadyDone.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(alreadyDone.stdout)).toMatchObject({
+        ok: false,
+        error: "task_already_closed",
+        key: "TM-1",
+        col: "done",
+      });
+      const forcedDone = await run(["resolve", "TM-1", "--force", "--dry-run", "--json"], sandbox);
+      expect(forcedDone.code).toBe(EXIT_OK);
+      expect(JSON.parse(forcedDone.stdout)).toMatchObject({ ok: true, event: ROOT_1 });
 
-      // When only approval card + root + human comments exist -> NEVER auto-selects card, human comment, or root!
+      // Alert-only thread with zero agent replies still defaults cleanly to task.root
       const tm2 = fake.state.tasks.get(`team:${ROOT_2}`)!;
-      const peerReplyId = "89".repeat(32);
-      const mergeCardId = "8a".repeat(32);
-      tm2.events.push(
-        {
-          id: peerReplyId,
-          pubkey: TEST_PUBKEY, // human colleague
-          created_at: now - 5,
-          kind: 9,
-          tags: [["h", "ch-general"], ["e", ROOT_2, "", "reply"]],
-          content: "Human colleague comment",
-          sig: "0".repeat(128),
-        },
-        {
-          id: mergeCardId,
-          pubkey: TEST_MACHINE_PUBKEY,
-          created_at: now - 2,
-          kind: 9,
-          tags: [["h", "ch-general"], ["merge-review", "1"]],
-          content: "Merge review card",
-          sig: "0".repeat(128),
-        },
-      );
-      const noAgentAnswer = await run(["resolve", "TM-2"], sandbox);
-      expect(noAgentAnswer.code).toBe(EXIT_CONFLICT);
-      expect(noAgentAnswer.stderr).toContain("No agent answer found to resolve; pass --event <EVENT_ID> to override.");
+      tm2.summary.template = "incident";
+      const alertDry = await run(["resolve", "TM-2", "--dry-run", "--json"], sandbox);
+      expect(alertDry.code).toBe(EXIT_OK);
+      expect(JSON.parse(alertDry.stdout)).toMatchObject({ ok: true, event: ROOT_2 });
 
       // Explicit --event succeeds for kind-9 event, fails EXIT_VALIDATION for kind-7 reaction, missing, or invalid hex
+      const peerReplyId = "89".repeat(32);
+      tm2.events.push({
+        id: peerReplyId,
+        pubkey: TEST_PUBKEY,
+        created_at: now - 5,
+        kind: 9,
+        tags: [["h", "ch-general"], ["e", ROOT_2, "", "reply"]],
+        content: "Human colleague comment",
+        sig: "0".repeat(128),
+      });
       const explicitRes = await run(["resolve", "TM-2", "--event", peerReplyId.toUpperCase(), "--json"], sandbox);
       expect(explicitRes.code).toBe(EXIT_OK);
       expect(JSON.parse(explicitRes.stdout)).toMatchObject({ ok: true, event: peerReplyId });
 
-      const explicitReaction = await run(["resolve", "TM-1", "--event", reactionEv.id], sandbox);
+      const explicitReaction = await run(["resolve", "TM-1", "--event", reactionEv.id, "--force"], sandbox);
       expect(explicitReaction.code).toBe(EXIT_VALIDATION);
       expect(explicitReaction.stderr).toContain("kind 7");
 
       expect((await run(["resolve", "TM-1", "--event", "not-hex"], sandbox)).code).toBe(EXIT_VALIDATION);
-      expect((await run(["resolve", "TM-1", "--event", "99".repeat(32)], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["resolve", "TM-1", "--event", "99".repeat(32), "--force"], sandbox)).code).toBe(EXIT_VALIDATION);
 
-      // No events at all -> EXIT_CONFLICT
-      tm2.events = [];
-      expect((await run(["resolve", "TM-2"], sandbox)).code).toBe(EXIT_CONFLICT);
+      // Canceled task also blocked without --force
+      tm2.summary.col = "canceled";
+      tm2.state.col = "canceled";
+      const canceledRes = await run(["resolve", "TM-2", "--json"], sandbox);
+      expect(canceledRes.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(canceledRes.stdout)).toMatchObject({ ok: false, error: "task_already_closed", col: "canceled" });
     });
   });
 

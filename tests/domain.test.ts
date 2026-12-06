@@ -187,8 +187,12 @@ const tasks: TaskSummary[] = [
 ];
 
 describe("domain constants and pure helpers", () => {
-  it("exposes all 10 templates, 6 columns, 6 task kinds, 7 reasons, and 4 priorities", () => {
-    expect(Object.keys(TEMPLATES)).toHaveLength(10);
+  it("exposes all 12 templates, 6 columns, 6 task kinds, 7 reasons, and 4 priorities", () => {
+    expect(Object.keys(TEMPLATES)).toHaveLength(12);
+    expect(TEMPLATES.remediation).toMatchObject({ id: "remediation", channel: "monitoring", entry: null });
+    expect(TEMPLATES.incident).toMatchObject({ id: "incident", channel: "monitoring", entry: null });
+    expect("stall" in TEMPLATES.remediation).toBe(false);
+    expect("stall" in TEMPLATES.incident).toBe(false);
     expect(COLUMNS).toHaveLength(6);
     expect(OPEN_COLUMNS).toEqual(["queued", "working", "needs", "shipping"]);
     expect(Object.keys(TASK_KINDS)).toEqual(["brainstorm", "canon", "hackathons", "implementation", "bug", "ask"]);

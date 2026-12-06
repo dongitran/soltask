@@ -14,12 +14,25 @@ export const ENV_NSEC = "SOLTASK_NSEC";
 export const ENV_COMMUNITY = "SOLTASK_COMMUNITY";
 export const MAX_CONFIG_BYTES = 1024 * 1024;
 export const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+export const COOKIE_VALUE_RE = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
 const HEADER_VALUE_RE = /^[\x20-\x7e]+$/;
 const SCHEME_RE = /^[a-z][a-z0-9+.-]*$/i;
 
 /** True when `value` is non-empty printable ASCII without leading/trailing whitespace or control characters. */
 export function isSafeHeaderValue(value: string): boolean {
   return value.length > 0 && value === value.trim() && HEADER_VALUE_RE.test(value);
+}
+
+/** True when `value` is a non-empty RFC 6265 `cookie-value` (valid cookie-octets, optionally wrapped in double quotes). */
+export function isSafeCookieValue(value: string): boolean {
+  if (value.length === 0) {
+    return false;
+  }
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    const inner = value.slice(1, -1);
+    return inner.length > 0 && COOKIE_VALUE_RE.test(inner);
+  }
+  return COOKIE_VALUE_RE.test(value);
 }
 
 export const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "::1"]);
@@ -40,6 +53,7 @@ export const SESSION_CONFIG_KEYS = [
 const FORBIDDEN_CONFIG_KEYS: ReadonlySet<string> = new Set(["nsec", "password"]);
 
 export type ServerOrigin = readonly [scheme: string, host: string, port: number];
+export type ServerScope = readonly [scheme: string, host: string, port: number, basePath: string];
 
 export interface CookieSessionAuth {
   mode: "cookie";
@@ -171,6 +185,48 @@ export function sameServerOrigin(a: string, b: string): boolean {
   const left = serverOrigin(a);
   const right = serverOrigin(b);
   return left !== null && right !== null && left.every((part, index) => part === right[index]);
+}
+
+/** `[scheme, hostname, port, normalizedBasePath]` for exact server scope comparison; null when not an http(s) URL. */
+export function serverScope(url: string): ServerScope | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const scheme = parsed.protocol.replace(/:$/, "");
+  if ((scheme !== "http" && scheme !== "https") || parsed.hostname === "") {
+    return null;
+  }
+  const port = parsed.port === "" ? (scheme === "https" ? 443 : 80) : Number(parsed.port);
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  return [scheme, parsed.hostname.toLowerCase(), port, basePath];
+}
+
+/** True when two URLs share the exact same `[scheme, host, port, normalizedBasePath]`. */
+export function sameServerScope(a: string, b: string): boolean {
+  const left = serverScope(a);
+  const right = serverScope(b);
+  return left !== null && right !== null && left.every((part, index) => part === right[index]);
+}
+
+/**
+ * True when `targetUrl` shares the same origin as `savedServerUrl` AND its normalized path equals or is nested under
+ * `savedServerUrl`'s normalized base path (e.g. saved `/app` matches `/app` or `/app/sub`, never `/other` or `/app2`).
+ */
+export function isWithinServerScope(targetUrl: string, savedServerUrl: string): boolean {
+  const target = serverScope(targetUrl);
+  const saved = serverScope(savedServerUrl);
+  if (target === null || saved === null) {
+    return false;
+  }
+  if (target[0] !== saved[0] || target[1] !== saved[1] || target[2] !== saved[2]) {
+    return false;
+  }
+  const savedBase = saved[3];
+  const targetBase = target[3];
+  return savedBase === "" || targetBase === savedBase || targetBase.startsWith(`${savedBase}/`);
 }
 
 /** True for plain `http:` to anything but loopback: credentials would cross the network in cleartext. */
@@ -431,7 +487,7 @@ export function parseCookiePair(raw: string): { name: string; value: string } | 
   }
   const name = firstPart.slice(0, eq).trim();
   const value = firstPart.slice(eq + 1).trim();
-  if (!COOKIE_NAME_RE.test(name) || !isSafeHeaderValue(value)) {
+  if (!COOKIE_NAME_RE.test(name) || !isSafeCookieValue(value)) {
     return null;
   }
   return { name, value };
@@ -447,6 +503,13 @@ function presentRawString(value: unknown): string | undefined {
 function assertSafeHeader(value: string, fieldName: string): string {
   if (!isSafeHeaderValue(value)) {
     throw new CliError(`Invalid ${fieldName}: contains disallowed HTTP header characters.`, { exitCode: EXIT_AUTH });
+  }
+  return value;
+}
+
+function assertSafeCookieValue(value: string, fieldName: string): string {
+  if (!isSafeCookieValue(value)) {
+    throw new CliError(`Invalid ${fieldName}: contains disallowed HTTP cookie value characters.`, { exitCode: EXIT_AUTH });
   }
   return value;
 }
@@ -529,7 +592,7 @@ export function resolveSession(
   }
 
   const savedServer = nonEmptyString(cfg["server"]);
-  if (savedServer === undefined || !sameServerOrigin(serverUrl, savedServer)) {
+  if (savedServer === undefined || !isWithinServerScope(serverUrl, savedServer)) {
     return null;
   }
   const cookieName = presentRawString(cfg["cookie_name"]);
@@ -540,7 +603,7 @@ export function resolveSession(
       mode: "cookie",
       source: "config",
       cookieName: assertValidCookieName(cookieName, "cookie_name"),
-      cookieValue: assertSafeHeader(cookieValue, "cookie_value"),
+      cookieValue: assertSafeCookieValue(cookieValue, "cookie_value"),
       unlock: assertSafeHeader(unlock, "unlock"),
     };
   }

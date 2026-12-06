@@ -9,13 +9,17 @@ import {
   SESSION_CONFIG_KEYS,
   configPermWarning,
   hasEnvCredentials,
+  hasSavedCredentials,
   inspectConfigFile,
   isNonLoopbackHttp,
+  isSafeCookieValue,
   isSafeHeaderValue,
+  isWithinServerScope,
+  loadConfig,
   normalizeServerUrl,
   resolveServer,
   resolveSession,
-  sameServerOrigin,
+  sameServerScope,
   saveConfig,
   withoutSessionFields,
   type CookieSessionAuth,
@@ -25,7 +29,7 @@ import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../
 import { readUtf8File } from "../fsutil.js";
 import { displayText, emitJson, errOut, formatTable, out } from "../output.js";
 import type { CommunityView, MeCommunity, MeProfile, MeResponse } from "../types.js";
-import { errorMessage, isObject, nonEmptyString, utcNowIso, type JsonObject } from "../util.js";
+import { errorMessage, isObject, nonEmptyString, stripControls, utcNowIso, type JsonObject } from "../util.js";
 import { PROGRAM, PROTOCOL_VERSION } from "../version.js";
 
 const MIN_NODE_MAJOR = 22;
@@ -187,7 +191,7 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
   if (cookie === null || cookie.cleared || cookie.name === "" || cookie.value === "") {
     throw new CliError("Unexpected login response: session Set-Cookie header is missing.", { exitCode: EXIT_RUNTIME });
   }
-  if (!COOKIE_NAME_RE.test(cookie.name) || !isSafeHeaderValue(cookie.value)) {
+  if (!COOKIE_NAME_RE.test(cookie.name) || !isSafeCookieValue(cookie.value)) {
     throw new CliError("Unexpected login response: session cookie contains disallowed HTTP header characters.", {
       exitCode: EXIT_RUNTIME,
     });
@@ -228,37 +232,38 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
     );
   }
 
-  const oldServer = nonEmptyString(cfg["server"]);
-  const saved: JsonObject = {
-    ...cfg,
-    server: serverUrl,
-    cookie_name: cookie.name,
-    cookie_value: cookie.value,
-    unlock,
-    pubkey,
-    profile,
-    communities,
-    saved_at: utcNowIso(),
-  };
-  if (requestedCommunity !== undefined) {
-    saved["community"] = requestedCommunity;
-  } else if (oldServer !== undefined && !sameServerOrigin(oldServer, serverUrl)) {
-    const staleCommunity = nonEmptyString(saved["community"]);
-    if (staleCommunity !== undefined && !communities.some((c) => c.id === staleCommunity)) {
-      delete saved["community"];
-    }
-  }
-  delete saved["token"];
-  delete saved["nsec"];
-
+  let persistedCommunity: string | undefined;
   try {
+    const latestCfg = loadConfig(ctx.configPath);
+    const oldServer = nonEmptyString(latestCfg["server"]);
+    const saved: JsonObject = {
+      ...latestCfg,
+      server: serverUrl,
+      cookie_name: cookie.name,
+      cookie_value: cookie.value,
+      unlock,
+      pubkey,
+      profile,
+      communities,
+      saved_at: utcNowIso(),
+    };
+    if (requestedCommunity !== undefined) {
+      saved["community"] = requestedCommunity;
+    } else if (oldServer !== undefined && !sameServerScope(oldServer, serverUrl)) {
+      const staleCommunity = nonEmptyString(saved["community"]);
+      if (staleCommunity !== undefined && !communities.some((c) => c.id === staleCommunity)) {
+        delete saved["community"];
+      }
+    }
+    delete saved["token"];
+    delete saved["nsec"];
+
     saveConfig(ctx.configPath, saved);
+    persistedCommunity = nonEmptyString(saved["community"]);
   } catch (err) {
     await new ApiClient(serverUrl, rollbackSession, io.clientOptions).signOut().catch(() => undefined);
     throw err;
   }
-
-  const persistedCommunity = nonEmptyString(saved["community"]);
   const summary: JsonObject = {
     ok: true,
     server: serverUrl,
@@ -283,7 +288,7 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
     out(`Saved config: ${displayText(ctx.configPath)}`);
     const warning = configPermWarning(ctx.configPath, io.platform);
     if (warning !== null) {
-      errOut(`Note: ${warning}`);
+      errOut(`Note: ${stripControls(warning)}`);
     }
   }
   return EXIT_OK;
@@ -300,7 +305,7 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
   const session = serverUrl === null ? null : resolveSession(cfg, serverUrl, io.env);
   const savedServer = nonEmptyString(cfg["server"]);
   const clearsSavedLogin =
-    !envCreds && (serverUrl === null || (savedServer !== undefined && sameServerOrigin(serverUrl, savedServer)));
+    !envCreds && (serverUrl === null || (savedServer !== undefined && isWithinServerScope(serverUrl, savedServer)));
   const hasSavedSessionFields = SESSION_CONFIG_KEYS.some((key) => key in cfg);
 
   if (g.dryRun) {
@@ -353,12 +358,49 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
     note = "No active session configured.";
   }
 
+  const expectedUnlock = session?.source === "config" && session.mode === "cookie" ? session.unlock : undefined;
+  const expectedToken = session?.source === "config" && session.mode === "bearer" ? session.token : undefined;
+
   let configCleared = false;
   if (clearsSavedLogin) {
-    const { config, removed } = withoutSessionFields(cfg);
-    if (removed) {
-      saveConfig(ctx.configPath, config);
-      configCleared = true;
+    const latestCfg = loadConfig(ctx.configPath);
+    let canClear = localOnly;
+    let newerSessionDetected = false;
+    if (!canClear) {
+      const diskServer = nonEmptyString(latestCfg["server"]);
+      const diskUnlock = nonEmptyString(latestCfg["unlock"]);
+      const diskToken = nonEmptyString(latestCfg["token"]);
+      const serverStillMatches =
+        serverUrl === null || diskServer === undefined || isWithinServerScope(serverUrl, diskServer);
+      if (!serverStillMatches && hasSavedCredentials(latestCfg)) {
+        newerSessionDetected = true;
+      } else if (expectedUnlock !== undefined) {
+        if (diskUnlock === expectedUnlock) {
+          canClear = true;
+        } else if (hasSavedCredentials(latestCfg)) {
+          newerSessionDetected = true;
+        }
+      } else if (expectedToken !== undefined) {
+        if (diskToken === expectedToken && diskUnlock === undefined) {
+          canClear = true;
+        } else if (hasSavedCredentials(latestCfg)) {
+          newerSessionDetected = true;
+        }
+      } else if (hasSavedCredentials(latestCfg)) {
+        newerSessionDetected = true;
+      } else {
+        canClear = true;
+      }
+    }
+    if (canClear) {
+      const { config, removed } = withoutSessionFields(latestCfg);
+      if (removed) {
+        saveConfig(ctx.configPath, config);
+        configCleared = true;
+      }
+    } else if (newerSessionDetected) {
+      const preservedNote = "A newer session was saved while logging out; local config preserved.";
+      note = note === "" ? preservedNote : `${note} ${preservedNote}`;
     }
   }
 
@@ -371,7 +413,11 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
   } else if (serverRevoked && configCleared) {
     out("Logged out; server session ended and local config cleared.");
   } else if (serverRevoked) {
-    out("Logged out; server session ended (local config left intact).");
+    out(
+      note !== ""
+        ? `Logged out; server session ended. ${note}`
+        : "Logged out; server session ended (local config left intact).",
+    );
   } else {
     out(`Logged out locally. ${note}`.trim());
   }

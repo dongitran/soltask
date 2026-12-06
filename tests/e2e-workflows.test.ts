@@ -331,13 +331,13 @@ describe("end-to-end cross-command workflows", () => {
       sig: "0".repeat(128),
     });
 
-    // 10. resolve <KEY> --json
+    // 10. resolve <KEY> --json (defaults to thread root)
     const resolveRes = await run(["resolve", taskKey, "--json"], sandbox);
     expect(resolveRes.code).toBe(EXIT_OK);
     expect(parseJson(resolveRes.stdout)).toMatchObject({
       ok: true,
       key: taskKey,
-      event: agentAnswerId,
+      event: createdRoot,
     });
 
     // 11. overview --json confirms backlog decremented and done incremented

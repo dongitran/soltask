@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { runCli } from "./cli.js";
 import { EXIT_RUNTIME } from "./errors.js";
+import { stripControls } from "./util.js";
 
 function fail(reason: unknown): never {
   const message = reason instanceof Error ? reason.message : String(reason);
-  process.stderr.write(`soltask: unexpected error: ${message}\n`);
+  process.stderr.write(`soltask: unexpected error: ${stripControls(message)}\n`);
   process.exit(EXIT_RUNTIME);
 }
 

@@ -35,6 +35,7 @@ import {
   nonEmptyString,
   oneLine,
   parsePositiveInt,
+  shellQuoteArg,
   splitCsvList,
   stringList,
   stripControls,
@@ -108,6 +109,14 @@ describe("util", () => {
     expect(splitCsvList(["a, b", "b,c", " ", ""])).toEqual(["a", "b", "c"]);
     expect(oneLine("hi\n\x1b[31mred")).toBe("hi  [31mred");
     expect(oneLine("a\u061cb\u200ec\u200fd\u202ae\u202ef\u2066g\u2069h")).toBe("abcdefgh");
+    expect(oneLine("a\u2028b\u2029c")).toBe("a b c");
+    expect(shellQuoteArg("TM-1")).toBe("TM-1");
+    expect(shellQuoteArg("backend,security")).toBe("backend,security");
+    expect(shellQuoteArg("TM-1; id #")).toBe("'TM-1; id #'");
+    expect(shellQuoteArg("needs review")).toBe("'needs review'");
+    expect(shellQuoteArg("can't")).toBe("'can'\\''t'");
+    expect(shellQuoteArg("$(whoami)")).toBe("'$(whoami)'");
+    expect(shellQuoteArg("")).toBe("''");
     expect(stripControls("ok\n\t\x1b[31m")).toBe("ok\n\t[31m");
     expect(stripControls("line1\r\nline2\rspoof\u061c\u200e\u200f\u202a\u202e\u2066\u2069!")).toBe("line1\nline2spoof!");
     expect(hasDisallowedControls("ok\n\t")).toBe(false);
@@ -169,20 +178,24 @@ describe("output", () => {
     expect(formatTimestamp("bad\x1b[31m\n2026")).toBe("bad [31m 2026");
     expect(formatTimestamp({ k: 1 })).toBe('{"k":1}');
 
-    // emitJson and emitJsonLine escape DEL and 8-bit C1 controls ([\u007f-\u009f]) as valid RFC 8259 \uXXXX
+    // emitJson and emitJsonLine escape DEL, C1 controls, Bidi overrides, and U+2028/U+2029 as valid lossless RFC 8259 \uXXXX
     const c1Out: string[] = [];
+    const hostileText = "hi\u007f\u0080\u009b31m\u061c\u200e\u200f\u202a\u202egnp.exe\u2066\u2069a\u2028b\u2029c";
     withOutputSinks(
       { stdout: { write: (c) => c1Out.push(c) }, stderr: { write: () => undefined } },
       () => {
-        emitJson({ text: "hi\u007f\u0080\u009b31m" });
-        emitJsonLine({ text: "hi\u007f\u0080\u009b31m" });
+        emitJson({ text: hostileText });
+        emitJsonLine({ text: hostileText });
       },
     );
     expect(c1Out[0]).toContain("\\u007f\\u0080\\u009b31m");
-    expect(c1Out[1]).toContain("\\u007f\\u0080\\u009b31m");
-    expect(/[\u007f-\u009f]/.test(c1Out[0] ?? "")).toBe(false);
-    expect(/[\u007f-\u009f]/.test(c1Out[1] ?? "")).toBe(false);
-    expect(JSON.parse(c1Out[0] ?? "")).toEqual({ text: "hi\u007f\u0080\u009b31m" });
-    expect(JSON.parse(c1Out[1] ?? "")).toEqual({ text: "hi\u007f\u0080\u009b31m" });
+    expect(c1Out[0]).toContain("\\u202e");
+    expect(c1Out[0]).toContain("\\u2028");
+    expect(c1Out[0]).toContain("\\u2029");
+    expect(c1Out[1]).toContain("\\u202e");
+    expect(/[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/.test(c1Out[0] ?? "")).toBe(false);
+    expect(/[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/.test(c1Out[1] ?? "")).toBe(false);
+    expect(JSON.parse(c1Out[0] ?? "")).toEqual({ text: hostileText });
+    expect(JSON.parse(c1Out[1] ?? "")).toEqual({ text: hostileText });
   });
 });

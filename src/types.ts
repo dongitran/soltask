@@ -15,7 +15,9 @@ export type TemplateId =
   | "discovery"
   | "ask"
   | "requirement"
-  | "fixrun";
+  | "fixrun"
+  | "remediation"
+  | "incident";
 
 export type TaskKindId = "brainstorm" | "canon" | "hackathons" | "implementation" | "bug" | "ask";
 
@@ -50,6 +52,7 @@ export interface ChannelView {
   visibility: "open" | "private";
   /** Per-agent channel rules describing who a person may mention and for what. */
   people: Record<string, string>;
+  myRole?: string | null;
 }
 
 export interface CommunityView {
@@ -58,6 +61,7 @@ export interface CommunityView {
   status: LinkState;
   lagSeconds: number;
   channels: ChannelView[];
+  lastReconcileAt?: number | string | null;
 }
 
 export interface SyncStatus {
@@ -73,6 +77,7 @@ export interface TaskReason {
   by: string;
   forWho: string[];
   cardId?: string;
+  eventId?: string;
   need?: number;
   level?: RiskLevel;
   blocked?: string;
@@ -86,9 +91,24 @@ export interface TaskTick {
 
 export interface TaskLinks {
   mr?: string;
+  mrs?: string[];
   pipeline?: string;
+  pipelines?: string[];
   path?: string;
 }
+
+export interface TaskItemView {
+  id?: string;
+  label?: string;
+  title?: string;
+  status?: string;
+  detail?: string;
+  url?: string;
+  settled?: boolean;
+  [key: string]: unknown;
+}
+
+export type TaskLiveness = string | Record<string, unknown> | null;
 
 export interface TaskTyping {
   by: string;
@@ -110,6 +130,9 @@ export interface TaskState {
   stageAt: Record<string, number>;
   budget?: number;
   active: string[];
+  participants?: string[];
+  liveness?: TaskLiveness;
+  items?: TaskItemView[];
 }
 
 export interface TaskSummary {
@@ -132,6 +155,9 @@ export interface TaskSummary {
   budget?: number;
   ticks: TaskTick[];
   active: string[];
+  participants?: string[];
+  liveness?: TaskLiveness;
+  items?: TaskItemView[];
   typing?: TaskTyping;
   links: TaskLinks;
   priority: Priority;

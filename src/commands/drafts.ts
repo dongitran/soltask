@@ -642,7 +642,10 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
     });
   }
 
-  const createdRes = await client.request<CreatedTaskResponse>("POST", "/api/tasks", { jsonBody: taskPayload });
+  const createdRes = await client.request<CreatedTaskResponse>("POST", "/api/tasks", {
+    jsonBody: taskPayload,
+    idempotent: true,
+  });
   const { root, key } = parseCreatedTaskResponse(createdRes.body);
   const { metaApplied } = await applyCreatedTaskMeta(client, ctx, {
     community: draft.community,
@@ -766,6 +769,7 @@ export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
       body: cleanBody,
       draftId: draft.id,
     },
+    idempotent: true,
   });
   const { root, key } = parseCreatedTaskResponse(createdRes.body);
   const { metaApplied } = await applyCreatedTaskMeta(client, ctx, {

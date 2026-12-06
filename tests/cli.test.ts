@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildMissingAuthHint, createCookieRenewalHandler } from "../src/cli.js";
 import { ENV_COOKIE, ENV_UNLOCK_KEY, loadConfig, saveConfig, type SessionAuth } from "../src/config.js";
 import { EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
+import { withOutputSinks } from "../src/output.js";
 import { PROGRAM, VERSION } from "../src/version.js";
 import { Sandbox, run } from "./helpers/run-cli.js";
 
@@ -134,11 +135,31 @@ describe("cli argument parsing, help, version, and errors", () => {
     expect(dirtyErr.stderr).not.toContain("\u202e");
     expect(dirtyErr.stderr).toContain("Unknown command: nope[31mredspoof");
 
-    // Multi-line parseArgs error (e.g. `--text "- bullet"`) is collapsed to a single clean line
-    const dashArg = await run(["reply", "TM-1", "--text", "- bullet"], sandbox);
-    expect(dashArg.code).toBe(EXIT_VALIDATION);
-    expect(dashArg.stderr.trim().split("\n")).toHaveLength(1);
-    expect(dashArg.stderr).toContain("ambiguous");
+    // Bare ambiguous leading-dash option value (e.g. typo `--dryrun` or `-v`) is NOT eaten and preserves Node's actionable hint on one line
+    const dashTypo = await run(["create", "--title", "--dryrun"], sandbox);
+    expect(dashTypo.code).toBe(EXIT_VALIDATION);
+    expect(dashTypo.stderr.trim().split("\n")).toHaveLength(1);
+    expect(dashTypo.stderr).toContain("ambiguous");
+    expect(dashTypo.stderr).toContain("--title=-");
+
+    const dashShortTypo = await run(["create", "--title", "-v"], sandbox);
+    expect(dashShortTypo.code).toBe(EXIT_VALIDATION);
+    expect(dashShortTypo.stderr).toContain("--title=-");
+
+    // Unambiguous leading-dash values (whitespace/newline, negative number, or 16-char --id/--draft-id) auto-bind cleanly
+    const bulletDry = await run(
+      ["draft", "create", "-c", "team", "--id", "-r1AuditDraft001", "--title", "- bullet item", "--body", "-42", "--dry-run", "--json"],
+      sandbox,
+      { env: { SOLTASK_SERVER: "https://board.example.com", SOLTASK_TOKEN: "tok_example123" } },
+    );
+    expect(bulletDry.code).toBe(EXIT_OK);
+    expect(JSON.parse(bulletDry.stdout)).toMatchObject({
+      ok: true,
+      dry_run: true,
+      id: "-r1AuditDraft001",
+      title: "- bullet item",
+      body: "-42",
+    });
 
     // Single-line JSONL error output for `watch --json`, `watch --jsonl`, and parse errors with `--jsonl`
     for (const args of [
@@ -230,6 +251,21 @@ describe("cli argument parsing, help, version, and errors", () => {
     });
     renew?.({ name: "task_board_session_80", value: "wrong_origin_sid" });
     expect(loadConfig(sandbox.configPath)["cookie_value"]).toBe("other_origin_sid");
+
+    // Persistence failure warning strips ANSI escape sequences from error message
+    const ansiWarn: string[] = [];
+    const badPath = `${sandbox.dir}/bad-\x1b[31mRED\x1b[0m`;
+    const failingRenew = createCookieRenewalHandler(badPath, serverUrl, configCookie);
+    // Point badPath at a directory so loadConfig throws with badPath in the error message
+    saveConfig(`${badPath}/inner.json`, { server: serverUrl });
+    withOutputSinks(
+      { stdout: { write: () => undefined }, stderr: { write: (chunk) => ansiWarn.push(chunk) } },
+      () => {
+        failingRenew?.({ name: "task_board_session_80", value: "x" });
+      },
+    );
+    expect(ansiWarn.join("")).toContain("could not persist renewed session cookie");
+    expect(ansiWarn.join("")).not.toContain("\x1b");
   });
 
   it("parses leading-dash base64url draft IDs (-... and --...) as positionals while keeping strict option parsing", async () => {
@@ -298,10 +334,20 @@ describe("cli argument parsing, help, version, and errors", () => {
     expect(retry.code).toBe(EXIT_OK);
     expect(JSON.parse(retry.stdout)).toMatchObject({ ok: true, draft_id: doubleDashId });
 
-    // Unknown options remain strictly rejected even when paired with a leading-dash draft ID
+    // Unknown options remain strictly rejected even when paired with a leading-dash draft ID,
+    // and 16-char lowercase kebab unknown flags (e.g. --invalid-option) are NEVER hijacked as draft IDs!
     const unknownOpt = await run(["draft", "show", singleDashId, "--bogus"], sandbox, baseOpts);
     expect(unknownOpt.code).toBe(EXIT_VALIDATION);
     expect(unknownOpt.stderr).toContain("--help");
+
+    const kebab16 = await run(["draft", "show", "--invalid-option"], sandbox, baseOpts);
+    expect(kebab16.code).toBe(EXIT_VALIDATION);
+    expect(kebab16.stderr).toContain("--invalid-option");
+
+    // Unique >=6-char single-dash draft ID prefixes work without `--`
+    const shortPrefix = await run(["draft", "show", singleDashId.slice(0, 6), "--json"], sandbox, baseOpts);
+    expect(shortPrefix.code).toBe(EXIT_OK);
+    expect(JSON.parse(shortPrefix.stdout)).toMatchObject({ draft: { id: singleDashId } });
 
     // String-taking option values are skipped (not stolen as a positional draft ID)
     const stolenCheck = await run(["draft", "update", "--title", singleDashId, "real_draft_id_01"], sandbox, baseOpts);

@@ -20,7 +20,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,7 @@ export const LIMITS = { packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 };
 
 const SMOKE_TIMEOUT_MS = 30_000;
 const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall"];
+const NPM_DRY_RUN_ENV_RE = /^npm_config_dry[_-]run$/i;
 const isWindows = process.platform === "win32";
 
 /** Parse CLI arguments: `{ mode: "full" }`, `{ mode: "pack", outDir }`, or `{ mode: "smoke", tarball }`. */
@@ -106,10 +107,37 @@ export function findManifestProblems(manifest) {
   return problems;
 }
 
+/** Return a child environment for `npm` with inherited dry-run flags removed unless `--dry-run` is explicitly passed. */
+export function sanitizeNpmEnv(args = [], env = process.env) {
+  const allowDryRun = args.some((arg) => arg === "--dry-run" || arg === "--dry-run=true");
+  const clean = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (!allowDryRun && NPM_DRY_RUN_ENV_RE.test(key)) {
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean;
+}
+
 /** `npm` runs through its `.cmd` shim on Windows, which needs a shell: quote what the shell would otherwise split or run. */
 function npm(args, options = {}) {
   const quoted = isWindows ? args.map((arg) => (/[\s&()^|<>]/.test(arg) ? `"${arg}"` : arg)) : args;
-  return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options });
+  const env = sanitizeNpmEnv(args, { ...process.env, ...(options.env ?? {}) });
+  return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options, env });
+}
+
+function tarCommand() {
+  if (isWindows && process.env.SystemRoot) {
+    const systemTar = join(process.env.SystemRoot, "System32", "tar.exe");
+    if (existsSync(systemTar)) {
+      return systemTar;
+    }
+  }
+  return "tar";
 }
 
 function smokeEnv() {
@@ -127,7 +155,10 @@ function smokeTest(tarballPath, projectDir, expectedVersion) {
   mkdirSync(projectDir);
   writeFileSync(join(projectDir, "package.json"), JSON.stringify({ name: "verify-package-scratch", private: true }));
   try {
-    npm(["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", tarballPath], { cwd: projectDir, stdio: "ignore" });
+    npm(["install", "--dry-run=false", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", tarballPath], {
+      cwd: projectDir,
+      stdio: "ignore",
+    });
   } catch (error) {
     return [`installing the tarball failed: ${error instanceof Error ? error.message : String(error)}`];
   }
@@ -198,7 +229,9 @@ function main() {
     mkdirSync(packDir, { recursive: true });
     npm(["run", "build"], { cwd: root, stdio: ["ignore", "inherit", "inherit"] });
 
-    const [pack] = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", packDir], { cwd: root, stdio: ["ignore", "pipe", "inherit"] }));
+    const [pack] = JSON.parse(
+      npm(["pack", "--dry-run=false", "--json", "--ignore-scripts", "--pack-destination", packDir], { cwd: root, stdio: ["ignore", "pipe", "inherit"] }),
+    );
     const tarballPath = join(packDir, pack.filename);
     const problems = findPackProblems(pack);
 
@@ -212,7 +245,7 @@ function main() {
 
     const unpacked = join(scratch, "unpacked");
     mkdirSync(unpacked);
-    execFileSync("tar", ["-xzf", tarballPath, "-C", unpacked], { stdio: "ignore" });
+    execFileSync(tarCommand(), ["-xzf", tarballPath, "-C", unpacked], { stdio: "ignore" });
     problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8"))));
     if (!isWindows && (statSync(join(unpacked, "package", "dist", "index.js")).mode & 0o111) === 0) {
       problems.push("dist/index.js is not executable in the tarball");

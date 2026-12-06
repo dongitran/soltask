@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ALLOWED_PATHS,
@@ -8,6 +10,7 @@ import {
   findManifestProblems,
   findPackProblems,
   parseArguments,
+  sanitizeNpmEnv,
 } from "../scripts/verify-package.mjs";
 
 const GOOD_FILES = [
@@ -148,4 +151,34 @@ describe("parseArguments", () => {
     expect(() => parseArguments(["--unknown"])).toThrow("unknown argument: --unknown");
     expect(() => parseArguments(["--out-dir", "a", "--smoke", "b.tgz"])).toThrow("use either --out-dir or --smoke, not both");
   });
+});
+
+describe("sanitizeNpmEnv", () => {
+  it("strips npm_config_dry_run case-insensitively unless --dry-run is explicitly requested", () => {
+    const dirty = {
+      PATH: "/usr/bin",
+      npm_config_dry_run: "true",
+      NPM_CONFIG_DRY_RUN: "true",
+      Npm_Config_Dry_Run: "true",
+      "npm_config_dry-run": "true",
+      npm_config_loglevel: "warn",
+    };
+    expect(sanitizeNpmEnv(["pack", "--json"], dirty)).toEqual({
+      PATH: "/usr/bin",
+      npm_config_loglevel: "warn",
+    });
+    expect(sanitizeNpmEnv(["pack", "--dry-run", "--json"], dirty)).toEqual(dirty);
+  });
+});
+
+describe("verify-package CLI under inherited dry-run env", () => {
+  it("packs, verifies, and smoke-tests cleanly when npm_config_dry_run=true is set", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    const scriptPath = fileURLToPath(new URL("../scripts/verify-package.mjs", import.meta.url));
+    const out = execFileSync(process.execPath, [scriptPath], {
+      env: { ...process.env, npm_config_dry_run: "true" },
+      encoding: "utf8",
+    });
+    expect(out).toContain(`verify-package: soltask@${manifest.version} ok`);
+  }, 60_000);
 });

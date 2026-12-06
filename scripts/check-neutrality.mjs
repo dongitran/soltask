@@ -422,6 +422,23 @@ export function maskPath(path, patterns) {
 }
 
 const isWindows = process.platform === "win32";
+const NPM_DRY_RUN_ENV_RE = /^npm_config_dry[_-]run$/i;
+
+/** Return a child environment for `npm` with inherited dry-run flags removed unless `--dry-run` is explicitly passed. */
+export function sanitizeNpmEnv(args = [], env = process.env) {
+  const allowDryRun = args.some((arg) => arg === "--dry-run" || arg === "--dry-run=true");
+  const clean = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (!allowDryRun && NPM_DRY_RUN_ENV_RE.test(key)) {
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean;
+}
 
 function git(root, args, options = {}) {
   return execFileSync("git", ["-C", root, ...args], {
@@ -434,9 +451,10 @@ function git(root, args, options = {}) {
 }
 
 /** `npm` runs through its `.cmd` shim on Windows, which needs a shell; every argument here is ours, not a person's. */
-function npm(args, options) {
+function npm(args, options = {}) {
   const quoted = isWindows ? args.map((arg) => (/[\s&()^|<>]/.test(arg) ? `"${arg}"` : arg)) : args;
-  return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options });
+  const env = sanitizeNpmEnv(args, { ...process.env, ...(options.env ?? {}) });
+  return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options, env });
 }
 
 function canonicalPath(path) {
@@ -637,8 +655,8 @@ function historyFiles(root) {
   return { files, names: [...names] };
 }
 
-function npmPackList(root) {
-  const output = npm(["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, stdio: ["ignore", "pipe", "ignore"] });
+function npmPackList(root, env) {
+  const output = npm(["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, stdio: ["ignore", "pipe", "ignore"], env });
   const [pack] = JSON.parse(output);
   return pack.files.map((file) => file.path);
 }
@@ -868,7 +886,7 @@ export function main(argv = process.argv.slice(2), env = process.env, cwd = proc
     }
 
     if (patterns.length > 0) {
-      for (const packed of npmPackList(root)) {
+      for (const packed of npmPackList(root, env)) {
         findings.push(...scanDenylist(packed, patterns, `npm package file ${packed}`).map((item) => ({ ...item, rule: "denylist-name", line: 0 })));
       }
     }
@@ -879,7 +897,11 @@ export function main(argv = process.argv.slice(2), env = process.env, cwd = proc
         return 2;
       }
       const [pack] = JSON.parse(
-        npm(["pack", "--json", "--ignore-scripts", "--pack-destination", scratch], { cwd: root, stdio: ["ignore", "pipe", "ignore"] }),
+        npm(["pack", "--dry-run=false", "--json", "--ignore-scripts", "--pack-destination", scratch], {
+          cwd: root,
+          stdio: ["ignore", "pipe", "ignore"],
+          env,
+        }),
       );
       const inside = tarballFiles(readFileSync(join(scratch, pack.filename)));
       scanned += inside.length;

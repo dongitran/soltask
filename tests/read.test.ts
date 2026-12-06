@@ -1,0 +1,869 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
+import type { ActivityItem, NostrEvent, ReasonType, TaskReason, TaskState, TaskSummary } from "../src/types.js";
+import {
+  TEST_AGENT_BRAINSTORM_PUBKEY,
+  TEST_AGENT_LEAD_PUBKEY,
+  TEST_MACHINE_PUBKEY,
+  TEST_OTHER_PUBKEY,
+  TEST_PUBKEY,
+  startFakeServer,
+  type FakeServer,
+} from "./helpers/fake-server.js";
+import { Sandbox, run, signIn } from "./helpers/run-cli.js";
+
+function addTask(
+  fake: FakeServer,
+  overrides: Partial<TaskSummary> & { key: string; root: string; community?: string },
+  events?: NostrEvent[],
+): TaskSummary {
+  const now = Math.floor(Date.now() / 1000);
+  const community = overrides.community ?? "team";
+  const summary: TaskSummary = {
+    community,
+    channel: community === "ops" ? "ch-plan" : "ch-brainstorm",
+    template: community === "ops" ? "plan" : "brainstorm",
+    title: `Task ${overrides.key}`,
+    requester: TEST_PUBKEY,
+    col: "working",
+    stage: "frame",
+    stageLabel: "Frame",
+    forMe: false,
+    since: now - 500,
+    last: now - 100,
+    agentMsgs: 1,
+    ticks: [{ at: now - 500, k: "p" }],
+    active: [],
+    links: {},
+    priority: "normal",
+    labels: [],
+    version: fake.state.version + 1,
+    ...overrides,
+  };
+  const state: TaskState = {
+    col: summary.col,
+    stage: summary.stage,
+    stageIdx: 1,
+    reason: summary.reason ?? null,
+    approvals: [],
+    agentMsgs: summary.agentMsgs,
+    personMsgs: 1,
+    ticks: summary.ticks,
+    since: summary.since,
+    last: summary.last,
+    links: summary.links,
+    stageAt: {},
+    ...(summary.budget === undefined ? {} : { budget: summary.budget }),
+    active: summary.active,
+  };
+  const defaultEvents: NostrEvent[] = events ?? [
+    {
+      id: summary.root,
+      pubkey: summary.requester ?? TEST_PUBKEY,
+      created_at: summary.since,
+      kind: 9,
+      tags: [["h", summary.channel]],
+      content: summary.title,
+      sig: "0".repeat(128),
+    },
+  ];
+  fake.state.tasks.set(`${community}:${summary.root}`, { summary, state, events: defaultEvents });
+  return summary;
+}
+
+describe("read commands (communities, overview, templates, list, inbox, show, agents, activity)", () => {
+  let fake: FakeServer;
+  let sandbox: Sandbox;
+
+  beforeEach(async () => {
+    fake = await startFakeServer();
+    sandbox = new Sandbox();
+  });
+
+  afterEach(async () => {
+    sandbox.cleanup();
+    await fake.close();
+  });
+
+  describe("communities", () => {
+    it("renders communities table, --channels with startable entries via canStart, and JSON output", async () => {
+      await signIn(fake, sandbox);
+
+      const textRes = await run(["communities"], sandbox);
+      expect(textRes.code).toBe(EXIT_OK);
+      expect(textRes.stdout).toContain("COMMUNITY");
+      expect(textRes.stdout).toContain("STATUS");
+      expect(textRes.stdout).toContain("LAG");
+      expect(textRes.stdout).toContain("CHANNELS");
+      expect(textRes.stdout).toContain("RELAY");
+      expect(textRes.stdout).toContain("team");
+      expect(textRes.stdout).toContain("ops");
+      expect(textRes.stdout).toContain("wss://relay.example.com/team");
+      expect(textRes.stderr).toBe("");
+
+      const chRes = await run(["communities", "--channels"], sandbox);
+      expect(chRes.code).toBe(EXIT_OK);
+      expect(chRes.stdout).toContain("#brainstorm");
+      expect(chRes.stdout).toContain("brainstorm-lead");
+      // machine-agent has "Only answers in the thread" -> canStart() is false
+      expect(chRes.stdout).not.toContain("machine-agent");
+      expect(chRes.stdout).toContain("#ops-private");
+      expect(chRes.stdout).toContain("private");
+      expect(chRes.stdout).toContain("#plan");
+      expect(chRes.stdout).toContain("plan-agent");
+
+      const jsonRes = await run(["communities", "--json"], sandbox);
+      expect(jsonRes.code).toBe(EXIT_OK);
+      const parsed = JSON.parse(jsonRes.stdout) as { communities: Array<{ id: string; status: string; channels: unknown[] }> };
+      expect(parsed.communities).toHaveLength(2);
+      expect(parsed.communities[0]).toMatchObject({ id: "team", status: "live" });
+    });
+
+    it("warns on non-live communities in text mode, honors --wait-live, and handles empty communities", async () => {
+      await signIn(fake, sandbox);
+
+      const team = fake.state.communities.find((c) => c.id === "team");
+      if (team !== undefined) {
+        team.status = "degraded";
+        team.lagSeconds = 12;
+      }
+
+      const degradedText = await run(["communities"], sandbox);
+      expect(degradedText.code).toBe(EXIT_OK);
+      expect(degradedText.stderr).toContain("Warning: community team is degraded (lag 12s); pass --wait-live to wait.");
+
+      const degradedJson = await run(["communities", "--json"], sandbox);
+      expect(degradedJson.code).toBe(EXIT_OK);
+      expect(degradedJson.stderr).toBe("");
+      expect(JSON.parse(degradedJson.stdout)).toMatchObject({
+        communities: expect.arrayContaining([expect.objectContaining({ id: "team", status: "degraded", lagSeconds: 12 })]),
+      });
+
+      fake.state.communityStatusQueue = [
+        { team: "connecting", ops: "live" },
+        { team: "live", ops: "live" },
+      ];
+      if (team !== undefined) {
+        team.lagSeconds = 0;
+      }
+      const waited = await run(["communities", "--wait-live"], sandbox, { sleepFn: async () => undefined });
+      expect(waited.code).toBe(EXIT_OK);
+      expect(waited.stderr).toBe("");
+
+      fake.state.communities = [];
+      const empty = await run(["communities"], sandbox);
+      expect(empty.code).toBe(EXIT_OK);
+      expect(empty.stdout).toContain("No communities");
+    });
+  });
+
+  describe("overview", () => {
+    it("summarizes counts across all communities including drafts backlog and totals row, and supports --community", async () => {
+      await signIn(fake, sandbox);
+
+      addTask(fake, { key: "TM-3", root: "44".repeat(32), col: "queued", stage: "sent" });
+      addTask(fake, { key: "TM-4", root: "55".repeat(32), col: "shipping", stage: "saving" });
+      addTask(fake, { key: "TM-5", root: "66".repeat(32), col: "done", stage: "saved" });
+      addTask(fake, { key: "TM-6", root: "77".repeat(32), col: "canceled", stage: "frame" });
+      addTask(fake, { key: "OPS-1", root: "88".repeat(32), community: "ops", col: "needs", forMe: true });
+
+      const multiJson = await run(["overview", "--json"], sandbox);
+      expect(multiJson.code).toBe(EXIT_OK);
+      const doc = JSON.parse(multiJson.stdout) as {
+        communities: Array<Record<string, unknown>>;
+        totals: Record<string, number>;
+      };
+      expect(doc.communities).toHaveLength(2);
+      expect(doc.communities[0]).toMatchObject({
+        id: "team",
+        status: "live",
+        lagSeconds: 0,
+        backlog: 1,
+        queued: 1,
+        working: 1,
+        needs: 1,
+        shipping: 1,
+        done: 1,
+        canceled: 1,
+        for_me: 1,
+        total: 7,
+      });
+      expect(doc.communities[1]).toMatchObject({
+        id: "ops",
+        status: "live",
+        backlog: 0,
+        needs: 1,
+        for_me: 1,
+        total: 1,
+      });
+      expect(doc.totals).toEqual({
+        backlog: 1,
+        queued: 1,
+        working: 1,
+        needs: 2,
+        shipping: 1,
+        done: 1,
+        canceled: 1,
+        for_me: 2,
+        total: 8,
+      });
+
+      const multiText = await run(["overview"], sandbox);
+      expect(multiText.code).toBe(EXIT_OK);
+      expect(multiText.stdout).toContain("COMMUNITY");
+      expect(multiText.stdout).toContain("FOR ME");
+      expect(multiText.stdout).toContain("TOTAL");
+
+      const singleJson = await run(["overview", "--community", "ops", "--json"], sandbox);
+      expect(singleJson.code).toBe(EXIT_OK);
+      const singleDoc = JSON.parse(singleJson.stdout) as { communities: Array<{ id: string }>; totals: { total: number } };
+      expect(singleDoc.communities).toHaveLength(1);
+      expect(singleDoc.communities[0]?.id).toBe("ops");
+      expect(singleDoc.totals.total).toBe(1);
+
+      const singleText = await run(["overview", "--community", "ops"], sandbox);
+      expect(singleText.code).toBe(EXIT_OK);
+      expect(singleText.stdout).toContain("ops");
+      expect(singleText.stdout).not.toMatch(/^TOTAL\s/m);
+    });
+
+    it("warns on degraded community and respects --wait-live", async () => {
+      await signIn(fake, sandbox);
+      const team = fake.state.communities.find((c) => c.id === "team");
+      if (team !== undefined) {
+        team.status = "connecting";
+        team.lagSeconds = 7;
+      }
+
+      const warnRes = await run(["overview", "--community", "team"], sandbox);
+      expect(warnRes.code).toBe(EXIT_OK);
+      expect(warnRes.stderr).toContain("Warning: community team is connecting (lag 7s); pass --wait-live to wait.");
+
+      fake.state.communityStatusQueue = [
+        { team: "connecting", ops: "live" },
+        { team: "live", ops: "live" },
+      ];
+      const waitedRes = await run(["overview", "--community", "team", "--wait-live"], sandbox, { sleepFn: async () => undefined });
+      expect(waitedRes.code).toBe(EXIT_OK);
+      expect(waitedRes.stderr).toBe("");
+    });
+  });
+
+  describe("templates", () => {
+    it("works completely offline by default, supports --all and single template inspection, and validates unknown IDs", async () => {
+      // No signIn, no server configured: offline!
+      const listText = await run(["templates"], sandbox);
+      expect(listText.code).toBe(EXIT_OK);
+      expect(listText.stdout).toContain("TEMPLATE");
+      expect(listText.stdout).toContain("brainstorm");
+      expect(listText.stdout).toContain("ask");
+      expect(listText.stdout).not.toContain("fixrun");
+      expect(fake.requests).toHaveLength(0);
+
+      const listJson = await run(["templates", "--json"], sandbox);
+      expect(listJson.code).toBe(EXIT_OK);
+      const parsed = JSON.parse(listJson.stdout) as { templates: Array<{ id: string }>; task_kinds: Record<string, unknown> };
+      expect(parsed.templates.map((t) => t.id)).toEqual(["brainstorm", "agent", "bug", "plan", "canon", "hackathons", "ask"]);
+      expect(parsed.task_kinds).toHaveProperty("brainstorm");
+      expect(parsed.task_kinds).toHaveProperty("ask");
+
+      const allText = await run(["templates", "--all"], sandbox);
+      expect(allText.code).toBe(EXIT_OK);
+      expect(allText.stdout).toContain("discovery");
+      expect(allText.stdout).toContain("requirement");
+      expect(allText.stdout).toContain("fixrun");
+      expect(allText.stdout).toContain("Outcome:");
+
+      const singleBrainstorm = await run(["templates", "brainstorm"], sandbox);
+      expect(singleBrainstorm.code).toBe(EXIT_OK);
+      expect(singleBrainstorm.stdout).toContain("Brainstorm");
+      expect(singleBrainstorm.stdout).toContain("Save card");
+      expect(singleBrainstorm.stdout).toContain("Stall:");
+      expect(singleBrainstorm.stdout).toContain("Budget:");
+
+      const singleAsk = await run(["templates", "ask"], sandbox);
+      expect(singleAsk.code).toBe(EXIT_OK);
+      expect(singleAsk.stdout).toContain("Quiet:");
+
+      const singleJson = await run(["templates", "canon", "--json"], sandbox);
+      expect(singleJson.code).toBe(EXIT_OK);
+      expect(JSON.parse(singleJson.stdout)).toMatchObject({
+        template: { id: "canon", channel: "canon", entry: "canon-lead" },
+      });
+
+      const unknown = await run(["templates", "not-a-template"], sandbox);
+      expect(unknown.code).toBe(EXIT_VALIDATION);
+    });
+
+    it("annotates availability when --check or explicit --community is passed", async () => {
+      await signIn(fake, sandbox);
+
+      const checkedAll = await run(["templates", "--check", "--json"], sandbox);
+      expect(checkedAll.code).toBe(EXIT_OK);
+      const allDoc = JSON.parse(checkedAll.stdout) as {
+        templates: Array<{ id: string; available: boolean }>;
+      };
+      const byId = new Map(allDoc.templates.map((t) => [t.id, t.available]));
+      expect(byId.get("brainstorm")).toBe(true);
+      expect(byId.get("plan")).toBe(true); // #plan exists on ops
+      expect(byId.get("bug")).toBe(false); // #bug-hunt not on team or ops
+      expect(byId.get("ask")).toBe(true);
+
+      const checkedTeam = await run(["templates", "--community", "team", "--json"], sandbox);
+      expect(checkedTeam.code).toBe(EXIT_OK);
+      const teamDoc = JSON.parse(checkedTeam.stdout) as {
+        templates: Array<{ id: string; available: boolean }>;
+      };
+      const teamById = new Map(teamDoc.templates.map((t) => [t.id, t.available]));
+      expect(teamById.get("brainstorm")).toBe(true);
+      expect(teamById.get("plan")).toBe(false); // #plan is only in ops
+      expect(teamById.get("ask")).toBe(true);
+
+      const checkedText = await run(["templates", "--check"], sandbox);
+      expect(checkedText.code).toBe(EXIT_OK);
+      expect(checkedText.stdout).toContain("AVAILABLE");
+
+      const singleChecked = await run(["templates", "bug", "--community", "team"], sandbox);
+      expect(singleChecked.code).toBe(EXIT_OK);
+      expect(singleChecked.stdout).toContain("Available: no");
+
+      const badComm = await run(["templates", "--community", "ghost"], sandbox);
+      expect(badComm.code).toBe(EXIT_RUNTIME);
+    });
+  });
+
+  describe("list", () => {
+    it("lists tasks across all communities, supports filtering, sorting, compact, limit, and validation", async () => {
+      await signIn(fake, sandbox);
+      const now = Math.floor(Date.now() / 1000);
+      addTask(fake, {
+        key: "TM-10",
+        root: "44".repeat(32),
+        channel: "ch-canon",
+        template: "canon",
+        title: "Define auth policy",
+        col: "done",
+        stage: "published",
+        stageLabel: "Published",
+        priority: "urgent",
+        labels: ["Security", "Backend"],
+        since: now - 50,
+        last: now - 10,
+      });
+      addTask(fake, {
+        key: "OPS-1",
+        root: "55".repeat(32),
+        community: "ops",
+        channel: "ch-plan",
+        template: "plan",
+        title: "Rollout monitoring",
+        col: "queued",
+        stage: "sent",
+        stageLabel: "Sent",
+        priority: "low",
+        labels: ["infra"],
+        since: now - 400,
+        last: now - 200,
+      });
+
+      // Default multi-community list (sorted by last desc)
+      const allJson = await run(["list", "--json"], sandbox);
+      expect(allJson.code).toBe(EXIT_OK);
+      const allDoc = JSON.parse(allJson.stdout) as {
+        tasks: TaskSummary[];
+        communities: Array<{ id: string; status: string; lagSeconds: number }>;
+        total: number;
+      };
+      expect(allDoc.total).toBe(4);
+      expect(allDoc.tasks.map((t) => t.key)).toEqual(["TM-10", "TM-2", "TM-1", "OPS-1"]);
+      expect(allDoc.communities).toHaveLength(2);
+
+      // Multi-community text shows COMMUNITY column; single-community omits it
+      const multiText = await run(["list"], sandbox);
+      expect(multiText.code).toBe(EXIT_OK);
+      expect(multiText.stdout).toContain("COMMUNITY");
+      expect(multiText.stdout).toContain("OPS-1");
+
+      const singleText = await run(["list", "--community", "team"], sandbox);
+      expect(singleText.code).toBe(EXIT_OK);
+      expect(singleText.stdout).not.toContain("COMMUNITY");
+      expect(singleText.stdout).not.toContain("OPS-1");
+
+      // --col single non-alias sends col query to server
+      fake.requests.length = 0;
+      const singleCol = await run(["list", "--community", "team", "--col", "needs", "--json"], sandbox);
+      expect(singleCol.code).toBe(EXIT_OK);
+      expect(fake.lastRequest("GET", "/api/tasks")?.query["col"]).toBe("needs");
+      expect((JSON.parse(singleCol.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      // --col open expands to queued,working,needs,shipping without sending col=open to server
+      fake.requests.length = 0;
+      const openCol = await run(["list", "--col", "open", "--json"], sandbox);
+      expect(openCol.code).toBe(EXIT_OK);
+      expect(fake.lastRequest("GET", "/api/tasks")?.query["col"]).toBeUndefined();
+      expect((JSON.parse(openCol.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-2", "TM-1", "OPS-1"]);
+
+      // --col multi CSV
+      const multiCol = await run(["list", "--col", "done,queued", "--json"], sandbox);
+      expect(multiCol.code).toBe(EXIT_OK);
+      expect((JSON.parse(multiCol.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "OPS-1"]);
+
+      // --channel by #slug and ID
+      const bySlug = await run(["list", "--channel", "#BRAINSTORM", "--json"], sandbox);
+      expect(bySlug.code).toBe(EXIT_OK);
+      expect((JSON.parse(bySlug.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      const byId = await run(["list", "--channel", "ch-plan", "--json"], sandbox);
+      expect(byId.code).toBe(EXIT_OK);
+      expect((JSON.parse(byId.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["OPS-1"]);
+
+      // --template, --reason, --priority, --label, --for-me, --mine
+      const byTpl = await run(["list", "--template", "canon,plan", "--json"], sandbox);
+      expect((JSON.parse(byTpl.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "OPS-1"]);
+
+      const byReason = await run(["list", "--reason", "approve", "--json"], sandbox);
+      expect((JSON.parse(byReason.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      const byPrio = await run(["list", "--priority", "urgent,high", "--json"], sandbox);
+      expect((JSON.parse(byPrio.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "TM-2"]);
+
+      const byLabel = await run(["list", "--label", "backend", "--json"], sandbox);
+      expect((JSON.parse(byLabel.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "TM-1"]);
+
+      const byForMe = await run(["list", "--for-me", "--json"], sandbox);
+      expect((JSON.parse(byForMe.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      fake.requests.length = 0;
+      const byMine = await run(["list", "--community", "team", "--mine", "--json"], sandbox);
+      expect(byMine.code).toBe(EXIT_OK);
+      expect(fake.lastRequest("GET", "/api/tasks")?.query["mine"]).toBe("1");
+
+      // --q sends q param and matches title
+      fake.requests.length = 0;
+      const byQ = await run(["list", "--community", "team", "--q", "caching", "--json"], sandbox);
+      expect(byQ.code).toBe(EXIT_OK);
+      expect(fake.lastRequest("GET", "/api/tasks")?.query["q"]).toBe("caching");
+      expect((JSON.parse(byQ.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      // --sort priority, since, key (natural order TM-1, TM-2, TM-10)
+      const sortPrio = await run(["list", "--sort", "priority", "--json"], sandbox);
+      expect((JSON.parse(sortPrio.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "TM-2", "TM-1", "OPS-1"]);
+
+      const sortKey = await run(["list", "--community", "team", "--sort", "key", "--json"], sandbox);
+      expect((JSON.parse(sortKey.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1", "TM-2", "TM-10"]);
+
+      const sortSince = await run(["list", "--community", "team", "--sort", "since", "--json"], sandbox);
+      expect((JSON.parse(sortSince.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-10", "TM-1", "TM-2"]);
+
+      // --limit and --compact
+      const limited = await run(["list", "--community", "team", "--sort", "key", "--limit", "2", "--compact", "--json"], sandbox);
+      expect(limited.code).toBe(EXIT_OK);
+      const limitedDoc = JSON.parse(limited.stdout) as { tasks: Array<Record<string, unknown>>; total: number };
+      expect(limitedDoc.tasks).toHaveLength(2);
+      expect(limitedDoc.total).toBe(3);
+      expect(Object.keys(limitedDoc.tasks[0] ?? {}).sort()).toEqual(
+        ["col", "community", "forMe", "key", "last", "priority", "reason", "stage", "title"],
+      );
+
+      const compactText = await run(["list", "--compact"], sandbox);
+      expect(compactText.code).toBe(EXIT_OK);
+      expect(compactText.stdout).not.toContain("UPDATED");
+
+      // Empty result text
+      const none = await run(["list", "--label", "does-not-exist"], sandbox);
+      expect(none.code).toBe(EXIT_OK);
+      expect(none.stdout).toContain("No tasks match.");
+
+      // Validation errors
+      expect((await run(["list", "--col", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--template", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--reason", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--priority", "extreme"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--limit", "0"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--sort", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--channel", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
+    });
+
+    it("applies client-side --q matching against key, labels, and stageLabel when server returns broad results", async () => {
+      await signIn(fake, sandbox);
+      const existingTasks = [...fake.state.tasks.values()].map((t) => t.summary);
+      fake.state.scripted.set("GET /api/tasks", {
+        status: 200,
+        body: { status: { state: "live", degradedSince: null, lagSeconds: 0 }, version: 3, tasks: existingTasks },
+      });
+
+      const byKey = await run(["list", "--community", "team", "--q", "TM-2", "--json"], sandbox);
+      expect(byKey.code).toBe(EXIT_OK);
+      expect((JSON.parse(byKey.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-2"]);
+
+      fake.state.scripted.set("GET /api/tasks", {
+        status: 200,
+        body: { status: { state: "live", degradedSince: null, lagSeconds: 0 }, version: 3, tasks: existingTasks },
+      });
+      const byStage = await run(["list", "--community", "team", "--q", "save card", "--json"], sandbox);
+      expect(byStage.code).toBe(EXIT_OK);
+      expect((JSON.parse(byStage.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+    });
+  });
+
+  describe("inbox", () => {
+    it("splits for_me and waiting_on_others sorted oldest first, resolves actor names, and emits next_command for every reason type", async () => {
+      await signIn(fake, sandbox);
+      const now = Math.floor(Date.now() / 1000);
+
+      const reasons: Array<{ key: string; type: ReasonType; forMe: boolean; atOffset: number; expectedCmd: string }> = [
+        { key: "TM-10", type: "answer", forMe: true, atOffset: 900, expectedCmd: 'soltask answer TM-10 --text "<reply>"' },
+        { key: "TM-11", type: "publish", forMe: true, atOffset: 500, expectedCmd: "soltask publish TM-11" },
+        {
+          key: "TM-12",
+          type: "decide",
+          forMe: false,
+          atOffset: 800,
+          expectedCmd: 'soltask decide TM-12 <accepted|rejected|done> --reason "<reason>"',
+        },
+        { key: "TM-13", type: "nudge", forMe: false, atOffset: 700, expectedCmd: "soltask nudge TM-13" },
+        { key: "TM-14", type: "retry", forMe: false, atOffset: 600, expectedCmd: "soltask retry TM-14" },
+        { key: "TM-15", type: "unblock", forMe: false, atOffset: 400, expectedCmd: 'soltask unblock TM-15 --text "<what you did>"' },
+      ];
+      reasons.forEach((item, idx) => {
+        const reason: TaskReason = {
+          type: item.type,
+          label: `Need ${item.type}`,
+          at: now - item.atOffset,
+          by: TEST_AGENT_BRAINSTORM_PUBKEY,
+          forWho: item.forMe ? [TEST_PUBKEY] : [TEST_OTHER_PUBKEY],
+        };
+        addTask(fake, {
+          key: item.key,
+          root: `${String(idx + 40).padStart(2, "0")}`.repeat(32),
+          col: "needs",
+          reason,
+          forMe: item.forMe,
+          since: now - item.atOffset,
+        });
+      });
+
+      const jsonRes = await run(["inbox", "--json"], sandbox);
+      expect(jsonRes.code).toBe(EXIT_OK);
+      const doc = JSON.parse(jsonRes.stdout) as {
+        for_me: Array<{ key: string; by_name: string; next_command: string }>;
+        waiting_on_others: Array<{ key: string; by_name: string; next_command: string }>;
+        total: number;
+      };
+      // Oldest first: TM-10 (900s), TM-11 (500s), TM-1 (120s)
+      expect(doc.for_me.map((t) => t.key)).toEqual(["TM-10", "TM-11", "TM-1"]);
+      expect(doc.for_me[0]?.by_name).toBe("Brainstorm Lead");
+      expect(doc.for_me[0]?.next_command).toBe('soltask answer TM-10 --text "<reply>"');
+      expect(doc.for_me[1]?.next_command).toBe("soltask publish TM-11");
+      expect(doc.for_me[2]?.by_name).toBe("Machine Agent");
+      expect(doc.for_me[2]?.next_command).toBe("soltask approve TM-1");
+
+      // Waiting on others oldest first: TM-12 (800s), TM-13 (700s), TM-14 (600s), TM-15 (400s)
+      expect(doc.waiting_on_others.map((t) => t.key)).toEqual(["TM-12", "TM-13", "TM-14", "TM-15"]);
+      expect(doc.waiting_on_others.map((t) => t.next_command)).toEqual([
+        'soltask decide TM-12 <accepted|rejected|done> --reason "<reason>"',
+        "soltask nudge TM-13",
+        "soltask retry TM-14",
+        'soltask unblock TM-15 --text "<what you did>"',
+      ]);
+      expect(doc.total).toBe(7);
+
+      // Text output shows both groups and NEXT column; --compact hides NEXT
+      const textRes = await run(["inbox"], sandbox);
+      expect(textRes.code).toBe(EXIT_OK);
+      expect(textRes.stdout).toContain("For you (3)");
+      expect(textRes.stdout).toContain("Waiting on others (4)");
+      expect(textRes.stdout).toContain("NEXT");
+      expect(textRes.stdout).toContain("soltask approve TM-1");
+
+      const compactRes = await run(["inbox", "--compact"], sandbox);
+      expect(compactRes.code).toBe(EXIT_OK);
+      expect(compactRes.stdout).not.toContain("NEXT");
+
+      // --for-me omits Waiting on others
+      const forMeOnly = await run(["inbox", "--for-me"], sandbox);
+      expect(forMeOnly.code).toBe(EXIT_OK);
+      expect(forMeOnly.stdout).toContain("For you (3)");
+      expect(forMeOnly.stdout).not.toContain("Waiting on others");
+
+      // --limit caps total returned items
+      const limited = await run(["inbox", "--limit", "4", "--json"], sandbox);
+      expect(limited.code).toBe(EXIT_OK);
+      const limDoc = JSON.parse(limited.stdout) as { for_me: unknown[]; waiting_on_others: unknown[]; total: number };
+      expect(limDoc.for_me).toHaveLength(3);
+      expect(limDoc.waiting_on_others).toHaveLength(1);
+      expect(limDoc.total).toBe(4);
+
+      expect((await run(["inbox", "--limit", "-5"], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      // Clear inbox
+      fake.state.tasks.clear();
+      const empty = await run(["inbox"], sandbox);
+      expect(empty.code).toBe(EXIT_OK);
+      expect(empty.stdout).toContain("Inbox is clear.");
+    });
+  });
+
+  describe("show", () => {
+    it("displays metadata header, open reason details, resolved actor names, timeline, --tail, --full, and --raw", async () => {
+      await signIn(fake, sandbox);
+      const now = Math.floor(Date.now() / 1000);
+      const root1 = "11".repeat(32);
+      const stored = fake.state.tasks.get(`team:${root1}`);
+      expect(stored).toBeDefined();
+      if (stored !== undefined) {
+        stored.summary.links = { mr: "!12", pipeline: "#99", path: "docs/brainstorms/cache.md" };
+        stored.state.links = stored.summary.links;
+        if (stored.summary.reason !== undefined) {
+          stored.summary.reason.level = "HIGH";
+          stored.summary.reason.blocked = TEST_AGENT_LEAD_PUBKEY;
+          stored.summary.reason.until = now + 3600;
+        }
+        stored.events.push({
+          id: "99".repeat(32),
+          pubkey: TEST_AGENT_BRAINSTORM_PUBKEY,
+          created_at: now - 60,
+          kind: 9,
+          tags: [["h", "ch-brainstorm"], ["e", root1, "", "reply"]],
+          content: `Long body:\n${"x".repeat(600)}\u001b[31m`,
+          sig: "f".repeat(128),
+        });
+      }
+
+      // By key (case-insensitive)
+      const textRes = await run(["show", "tm-1"], sandbox);
+      expect(textRes.code).toBe(EXIT_OK);
+      expect(textRes.stdout).toContain("Key: TM-1");
+      expect(textRes.stdout).toContain("Title: Explore caching strategy");
+      expect(textRes.stdout).toContain("Community: team");
+      expect(textRes.stdout).toContain("#brainstorm");
+      expect(textRes.stdout).toContain("Requester: Example User");
+      expect(textRes.stdout).toContain("!12");
+      expect(textRes.stdout).toContain("#99");
+      expect(textRes.stdout).toContain("docs/brainstorms/cache.md");
+      expect(textRes.stdout).toContain("Active: Brainstorm Lead");
+      expect(textRes.stdout).toContain("HIGH");
+      expect(textRes.stdout).toContain("cardId=");
+      expect(textRes.stdout).toContain("Example User (person):");
+      expect(textRes.stdout).toContain("Machine Agent (agent):");
+      // Default truncates > 500 chars and strips escape control byte
+      expect(textRes.stdout).toContain("\u2026");
+      expect(textRes.stdout).not.toContain("\u001b");
+
+      // --full avoids truncation
+      const fullRes = await run(["show", root1.slice(0, 10), "--full"], sandbox);
+      expect(fullRes.code).toBe(EXIT_OK);
+      expect(fullRes.stdout).toContain("x".repeat(600));
+
+      // --tail 1 in JSON reports sliced events and total_events
+      const tailJson = await run(["show", "TM-1", "--tail", "1", "--json"], sandbox);
+      expect(tailJson.code).toBe(EXIT_OK);
+      const tailDoc = JSON.parse(tailJson.stdout) as {
+        task: TaskSummary;
+        channel: { slug: string } | null;
+        events: Array<Record<string, unknown>>;
+        total_events: number;
+        resolved_names: Record<string, string>;
+      };
+      expect(tailDoc.task.key).toBe("TM-1");
+      expect(tailDoc.channel?.slug).toBe("brainstorm");
+      expect(tailDoc.events).toHaveLength(1);
+      expect(tailDoc.total_events).toBe(3);
+      expect(tailDoc.events[0]).not.toHaveProperty("sig");
+      expect(tailDoc.events[0]).not.toHaveProperty("tags");
+      expect(tailDoc.resolved_names[TEST_PUBKEY]).toBe("Example User");
+      expect(tailDoc.resolved_names[TEST_MACHINE_PUBKEY]).toBe("Machine Agent");
+
+      // --raw includes kind/tags/sig in JSON and prints them in text
+      const rawJson = await run(["show", "TM-1", "--raw", "--json"], sandbox);
+      expect(rawJson.code).toBe(EXIT_OK);
+      const rawDoc = JSON.parse(rawJson.stdout) as { events: NostrEvent[] };
+      expect(rawDoc.events).toHaveLength(3);
+      expect(rawDoc.events[0]).toMatchObject({ kind: 9, sig: "0".repeat(128) });
+      expect(Array.isArray(rawDoc.events[0]?.tags)).toBe(true);
+
+      const rawText = await run(["show", "TM-1", "--raw", "--tail", "1"], sandbox);
+      expect(rawText.code).toBe(EXIT_OK);
+      expect(rawText.stdout).toContain("kind=9");
+      expect(rawText.stdout).toContain("tags=");
+
+      // Validation and not found
+      expect((await run(["show", "TM-1", "--tail", "0"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["show"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["show", "TM-999"], sandbox)).code).toBe(EXIT_RUNTIME);
+    });
+  });
+
+  describe("agents", () => {
+    it("lists agents across communities, computes status, and filters by --status, --channel, --kind, --q", async () => {
+      await signIn(fake, sandbox);
+
+      const allJson = await run(["agents", "--json"], sandbox);
+      expect(allJson.code).toBe(EXIT_OK);
+      const doc = JSON.parse(allJson.stdout) as {
+        agents: Array<{ id: string; community: string; status: string }>;
+      };
+      expect(doc.agents).toHaveLength(7);
+      const statusMap = new Map(doc.agents.map((a) => [a.id, a.status]));
+      expect(statusMap.get("brainstorm-lead")).toBe("working");
+      expect(statusMap.get("hackathon-lead")).toBe("idle");
+      expect(statusMap.get("tech-agent")).toBe("away");
+      expect(statusMap.get("agent-lead")).toBe("down");
+      expect(statusMap.get("machine-agent")).toBe("key");
+
+      const multiText = await run(["agents"], sandbox);
+      expect(multiText.code).toBe(EXIT_OK);
+      expect(multiText.stdout).toContain("COMMUNITY");
+      expect(multiText.stdout).toContain("abc1234");
+
+      const singleText = await run(["agents", "--community", "ops"], sandbox);
+      expect(singleText.code).toBe(EXIT_OK);
+      expect(singleText.stdout).not.toContain("COMMUNITY");
+      expect(singleText.stdout).toContain("plan-agent");
+
+      const byStatus = await run(["agents", "--status", "down,away", "--json"], sandbox);
+      expect(byStatus.code).toBe(EXIT_OK);
+      expect((JSON.parse(byStatus.stdout) as { agents: Array<{ id: string }> }).agents.map((a) => a.id)).toEqual([
+        "tech-agent",
+        "agent-lead",
+      ]);
+
+      const byChannel = await run(["agents", "--channel", "#canon", "--json"], sandbox);
+      expect((JSON.parse(byChannel.stdout) as { agents: Array<{ id: string }> }).agents.map((a) => a.id)).toEqual([
+        "ba-agent",
+        "tech-agent",
+        "machine-agent",
+      ]);
+
+      const byKind = await run(["agents", "--kind", "machine", "--json"], sandbox);
+      expect((JSON.parse(byKind.stdout) as { agents: Array<{ id: string }> }).agents.map((a) => a.id)).toEqual(["machine-agent"]);
+
+      const byQ = await run(["agents", "--q", "rollout", "--json"], sandbox);
+      expect((JSON.parse(byQ.stdout) as { agents: Array<{ id: string }> }).agents.map((a) => a.id)).toEqual(["plan-agent"]);
+
+      const empty = await run(["agents", "--q", "no-such-agent"], sandbox);
+      expect(empty.code).toBe(EXIT_OK);
+      expect(empty.stdout).toContain("No agents match.");
+
+      expect((await run(["agents", "--status", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["agents", "--channel", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
+    });
+  });
+
+  describe("activity", () => {
+    it("merges and sorts activity across communities descending by created_at, resolves authors, and enforces --limit", async () => {
+      await signIn(fake, sandbox);
+      const now = Math.floor(Date.now() / 1000);
+      const opsEvent: ActivityItem = {
+        event: {
+          id: "aa".repeat(32),
+          pubkey: "2".repeat(64),
+          created_at: now - 30,
+          kind: 9,
+          tags: [["h", "ch-plan"]],
+          content: "Drafted rollout step 1",
+          sig: "0".repeat(128),
+        },
+        task: { key: "OPS-1", root: "88".repeat(32), title: "Rollout monitoring" },
+      };
+      fake.state.activity["ops"] = [opsEvent];
+
+      const jsonRes = await run(["activity", "--json"], sandbox);
+      expect(jsonRes.code).toBe(EXIT_OK);
+      const doc = JSON.parse(jsonRes.stdout) as {
+        items: Array<{ community: string; author_name: string; task: { key: string } }>;
+      };
+      expect(doc.items).toHaveLength(2);
+      expect(doc.items[0]).toMatchObject({ community: "ops", author_name: "Plan Agent", task: { key: "OPS-1" } });
+      expect(doc.items[1]).toMatchObject({ community: "team", author_name: "Machine Agent", task: { key: "TM-1" } });
+
+      const limited = await run(["activity", "--limit", "1", "--json"], sandbox);
+      expect(limited.code).toBe(EXIT_OK);
+      expect((JSON.parse(limited.stdout) as { items: unknown[] }).items).toHaveLength(1);
+
+      const textRes = await run(["activity"], sandbox);
+      expect(textRes.code).toBe(EXIT_OK);
+      expect(textRes.stdout).toContain("TIME");
+      expect(textRes.stdout).toContain("COMMUNITY");
+      expect(textRes.stdout).toContain("Plan Agent");
+      expect(textRes.stdout).toContain("Drafted rollout step 1");
+
+      const singleComm = await run(["activity", "--community", "team"], sandbox);
+      expect(singleComm.code).toBe(EXIT_OK);
+      expect(singleComm.stdout).not.toContain("COMMUNITY");
+      expect(singleComm.stdout).toContain("TM-1");
+
+      expect((await run(["activity", "--limit", "0"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["activity", "--limit", "201"], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      fake.state.activity["team"] = [];
+      fake.state.activity["ops"] = [];
+      const empty = await run(["activity"], sandbox);
+      expect(empty.code).toBe(EXIT_OK);
+      expect(empty.stdout).toContain("No recent activity.");
+    });
+  });
+
+  describe("edge cases and empty states", () => {
+    it("handles empty channels, empty overview, waiting-only inbox, empty thread events, and degraded warnings", async () => {
+      await signIn(fake, sandbox);
+
+      const ops = fake.state.communities.find((c) => c.id === "ops");
+      if (ops !== undefined) {
+        ops.channels = [];
+      }
+      const emptyCh = await run(["communities", "--channels"], sandbox);
+      expect(emptyCh.code).toBe(EXIT_OK);
+      expect(emptyCh.stdout).toContain("(none)");
+
+      // Waiting-only inbox (for_me empty -> prints (none) under For you)
+      const root1 = "11".repeat(32);
+      const task1 = fake.state.tasks.get(`team:${root1}`);
+      if (task1 !== undefined) {
+        task1.summary.forMe = false;
+      }
+      const waitingOnly = await run(["inbox"], sandbox);
+      expect(waitingOnly.code).toBe(EXIT_OK);
+      expect(waitingOnly.stdout).toContain("For you (0)");
+      expect(waitingOnly.stdout).toContain("Waiting on others (1)");
+
+      // Show task with 0 events and unknown actor pubkey
+      if (task1 !== undefined) {
+        task1.events = [];
+        task1.summary.requester = null;
+        task1.summary.active = [];
+        task1.summary.labels = [];
+        task1.summary.links = {};
+        delete task1.summary.reason;
+        task1.state.reason = null;
+      }
+      const noEvents = await run(["show", "TM-1"], sandbox);
+      expect(noEvents.code).toBe(EXIT_OK);
+      expect(noEvents.stdout).toContain("(no events)");
+
+      // Unknown pubkey role in show
+      if (task1 !== undefined) {
+        task1.events = [
+          {
+            id: "ee".repeat(32),
+            pubkey: "7".repeat(64),
+            created_at: Math.floor(Date.now() / 1000) - 10,
+            kind: 9,
+            tags: [],
+            content: "External reply",
+            sig: "0".repeat(128),
+          },
+        ];
+      }
+      const unknownRole = await run(["show", "TM-1"], sandbox);
+      expect(unknownRole.code).toBe(EXIT_OK);
+      expect(unknownRole.stdout).toContain("(unknown): External reply");
+
+      // Empty communities in overview
+      fake.state.communities = [];
+      const emptyOverview = await run(["overview"], sandbox);
+      expect(emptyOverview.code).toBe(EXIT_OK);
+      expect(emptyOverview.stdout).toContain("No communities configured.");
+    });
+  });
+});

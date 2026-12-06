@@ -9,16 +9,16 @@ Zero-dependency Node.js (`>=22`) CLI for task board management, workflow automat
 
 ## Core Operating Rules
 
-1. **Branch on exit code (`0`–`5`) first; prefer `--json` (`--jsonl` for `watch`).** Data/JSON -> `stdout`; warnings, diagnostics, update notices -> `stderr`. JSON errors emit `{ ok: false, error, message, exit_code, retryable, retry_after? }`.
+1. **Branch on exit code (`0`–`5`) first; prefer `--json` (`--jsonl` for `watch`).** Data/JSON -> `stdout`; warnings, diagnostics, update notices -> `stderr`. Standard JSON errors emit `{ ok: false, error, message, exit_code, retryable, retry_after? }` (`doctor`, `self-update`, and `--dry-run` preflight return command-specific `ok: false` envelopes).
 2. **Mutations are non-interactive (no `y/n` prompts).** Preview with `--dry-run`. Pass `nsec` via `--nsec-stdin`, `--nsec-file PATH` (`0600`), or `SOLTASK_NSEC` (avoid argv `--nsec`). `config.json` (`0600` in `0700` dir, `<config>.lock`) never stores `nsec`; never print/commit it.
-3. **Inspect before mutating.** Run `doctor --wait-live --json`, `whoami --json`, `inbox --json`, `communities --channels --json`, or `templates [ID --check] --json` to verify sync, roles, channels, and entries.
+3. **Inspect before mutating.** Run `doctor --wait-live --json`, `whoami --json`, `inbox --json`, `communities --channels --json`, or `templates [ID] [--check] --json` to verify sync, roles, channels, and entries.
 4. **Precedence, scope & transport:**
    - `--server` > `SOLTASK_SERVER` > saved; `--config` > `SOLTASK_CONFIG` > `$XDG_CONFIG_HOME/soltask/config.json` (`~/.config/soltask/config.json`; Windows: `%APPDATA%\soltask\config.json`); `-c/--community` > `SOLTASK_COMMUNITY` > saved.
    - Saved creds bind to `[scheme, host, port, basePath]`; rotated `Set-Cookie` saves atomically (`cookie_issued_at`). `config set/unset server` clears incompatible session/`community`. Env creds are not origin-bound.
    - Redirects (`redirect_refused`), `Origin`/`Sec-Fetch-*`, and config/dir symlinks are refused; non-loopback `http://` warns on `stderr`.
 5. **Addressing, inputs & guards:**
    - `<REF>`: key (`TM-1`), 64-hex root, `>=8`-hex prefix, or `<community>:<ref>`. `<community>:<64-hex>` (or `-c` + 64-hex) calls `GET /api/tasks/:community/:root` directly (no scan; reaches archived closed tasks).
-   - Leading-dash draft IDs parse safely; `--title` is single-line (`<=200`c); messages cap at `65,536` UTF-8 bytes; `--<x>`, `--<x>-file`, `--<x>-stdin` are mutually exclusive.
+   - Leading-dash draft IDs parse safely; `--title` is single-line (`<=200`c); messages cap at `65,536` UTF-8 bytes; `--<x>*` below means mutually exclusive `--<x>|--<x>-file|--<x>-stdin`.
    - `--kind`: `brainstorm`, `canon`, `hackathons`, `implementation`, `bug`, `ask`, plus aliases `agent` (`#general`/`agent-lead`) and `plan` (`#plan`/`plan-agent`) sent as `ask`. `hackathons` needs one drafter (`@BA Agent` or `@Tech Agent`).
    - On `reason=decide`, non-`discovery` tasks without wildcard `forWho` (`remediation`/`incident`) route to `resolve`.
 6. **Global options work anywhere:** `--server URL`, `--config PATH`, `-c/--community ID`, `--json`, `--dry-run`, `--wait-live`, `-V/--version`, `-h/--help` (`soltask help [cmd]`). Run `soltask <cmd> --help` for full options.
@@ -40,7 +40,7 @@ Zero-dependency Node.js (`>=22`) CLI for task board management, workflow automat
 | `show <REF>` | Metadata + thread; `--tail N`, `--full`, `--raw` |
 | `agents` / `activity` | `--status down\|working\|idle\|away\|key`, `--channel`, `--kind`, `--q`; `--limit` (`1-200`, def `30`), `--type all\|cards\|people\|failures`, `--task REF` |
 | `watch [REF]` | `--until` (col/reason/`for-me`/`stage:<id>`), `--col`, `--timeout SEC`, `--jsonl`, `--include-typing` |
-| `draft list`, `draft show <ID>` | `--q`, `--all`; `show` takes 16c ID or `>=6`c prefix |
+| `draft list`, `draft show <ID>` | `--q`, `--all`; all `draft <subcmd> <ID>` (`show\|update\|delete\|send\|retry`) accept 16c ID or `>=6`c prefix |
 | `draft create`, `draft update <ID>`, `draft delete <ID>` | `--title`, `--body*`, `--id` (`create`), `--replace` (`update`) |
 | `draft send <ID>`, `draft retry <ID>` | `send`: `--kind`, `--channel`, `--entry`, `--priority`, `--label(s)`, `--force`; `retry`: `--priority`, `--label(s)` |
 | `meta <REF>` | `--priority`, `--labels CSV\|--clear-labels\|--add-label\|--remove-label` (<=10, <=40c) |
@@ -90,7 +90,7 @@ soltask watch TM-1 --until approve,done --timeout 600 --jsonl
 
 ## Subtle Traps
 
-- **`meta_update_failed`:** Task exists (`created: true`, `key`, `root`); never re-run `create`/`draft send` — run `soltask meta <KEY> ...`. If `key` is `null` (`meta_applied: false`), use `<community>:<root>`.
+- **Partial metadata (`create`/`draft send`/`draft retry`):** On `meta_update_failed` (`created: true`, `key`, `root`) or exit `0` with `key: null` (`meta_applied: false`), the task exists — never re-run; run `soltask meta <KEY|<community>:<root>> ...`.
 - **Env creds + `logout`:** Env creds or mismatched scope keep saved config (`config_cleared: false`).
 - **Machine agents:** `unblock` rejects `kind=machine` (`machine_not_mentionable`, exit `4`); use `resolve` (`remediation`/`incident`), `reply`, or `--to <LLM_AGENT>`.
 - **Backlog vs drafts:** `list`/`watch --col backlog` exclude drafts; use `draft list`.

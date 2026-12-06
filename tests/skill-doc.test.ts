@@ -5,6 +5,16 @@ import { describe, expect, it } from "vitest";
 import { GLOBAL_OPTIONS } from "../src/cli.js";
 import { buildRegistry } from "../src/commands/index.js";
 import {
+  ENV_COMMUNITY,
+  ENV_CONFIG,
+  ENV_COOKIE,
+  ENV_NSEC,
+  ENV_SERVER,
+  ENV_SSE_IDLE_MS,
+  ENV_TOKEN,
+  ENV_UNLOCK_KEY,
+} from "../src/config.js";
+import {
   EXIT_AUTH,
   EXIT_CONFLICT,
   EXIT_OK,
@@ -12,6 +22,13 @@ import {
   EXIT_VALIDATION,
   EXIT_WATCH_STOPPED,
 } from "../src/errors.js";
+import {
+  ENV_AUTO_UPDATE,
+  ENV_REEXEC_MARKER,
+  ENV_UPDATE_DEBUG,
+  ENV_UPDATE_INTERVAL_MINUTES,
+} from "../src/self-update/policy.js";
+import { ENV_NPM_REGISTRY } from "../src/self-update/registry.js";
 import { scanPath, scanText } from "../scripts/check-neutrality.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,20 +37,20 @@ const SKILL_PATH = join(root, SKILL_REL_PATH);
 const MAX_SKILL_BYTES = 11_000;
 
 const EXPECTED_ENV_VARS = [
-  "SOLTASK_SERVER",
-  "SOLTASK_CONFIG",
-  "SOLTASK_COMMUNITY",
-  "SOLTASK_COOKIE",
-  "SOLTASK_UNLOCK_KEY",
-  "SOLTASK_TOKEN",
-  "SOLTASK_NSEC",
-  "SOLTASK_SSE_IDLE_MS",
+  ENV_SERVER,
+  ENV_CONFIG,
+  ENV_COMMUNITY,
+  ENV_COOKIE,
+  ENV_UNLOCK_KEY,
+  ENV_TOKEN,
+  ENV_NSEC,
+  ENV_SSE_IDLE_MS,
   "SOLTASK_DEBUG",
-  "SOLTASK_AUTO_UPDATE",
-  "SOLTASK_UPDATE_INTERVAL_MINUTES",
-  "SOLTASK_NPM_REGISTRY",
-  "SOLTASK_UPDATE_DEBUG",
-  "SOLTASK_SELF_UPDATE_REEXEC",
+  ENV_AUTO_UPDATE,
+  ENV_UPDATE_INTERVAL_MINUTES,
+  ENV_NPM_REGISTRY,
+  ENV_UPDATE_DEBUG,
+  ENV_REEXEC_MARKER,
 ] as const;
 
 interface ParsedFrontmatter {
@@ -59,6 +76,9 @@ function parseFrontmatter(content: string): ParsedFrontmatter {
       throw new Error(`Unexpected frontmatter line (must be single-line key: value): ${JSON.stringify(line)}`);
     }
     const key = kv[1] ?? "";
+    if (Object.hasOwn(fields, key)) {
+      throw new Error(`Duplicate frontmatter key: ${key}`);
+    }
     const value = (kv[2] ?? "").trim().replace(/^(['"])(.*)\1$/, "$2");
     fields[key] = value;
   }
@@ -90,6 +110,7 @@ describe("bundled soltask skill (skills/soltask/SKILL.md)", () => {
     expect(description).not.toMatch(/\b(?:first run|then run|step \d|workflow:|steps:)\b/i);
     expect(description).not.toMatch(/\bI\b|\b(?:my|we|our)\b/i);
     expect(description).not.toContain("->");
+    expect(() => parseFrontmatter("---\nname: soltask\nname: duplicate\n---\nbody\n")).toThrow(/Duplicate frontmatter key/);
   });
 
   it("stays within the lean byte budget for npm package headroom", () => {

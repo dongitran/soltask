@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   COLUMNS,
   HACKATHON_DRAFTER_HINT,
@@ -702,5 +702,36 @@ describe("protocol event classifier (src/domain/protocol.ts)", () => {
       isFailure: false,
       isPerson: true,
     });
+  });
+
+  it("strips leading mentions and skips regex replacement when agent name lists are empty or blank", () => {
+    const emptyNames: readonly string[] = [];
+    const blankNames: readonly string[] = [""];
+    const botNames: readonly string[] = ["Bot"];
+
+    const replaceSpy = vi.spyOn(String.prototype, "replace");
+    let replaceCalls: number;
+    let emptyFirst: string;
+    let emptyCached: string;
+    let blankFirst: string;
+    let blankCached: string;
+    try {
+      emptyFirst = stripMention("  hello  ", emptyNames);
+      emptyCached = stripMention("@Bot hi", emptyNames);
+      blankFirst = stripMention("  @Bot hi  ", blankNames);
+      blankCached = stripMention("@Bot hi", blankNames);
+      replaceCalls = replaceSpy.mock.calls.length;
+    } finally {
+      replaceSpy.mockRestore();
+    }
+
+    expect(replaceCalls).toBe(0);
+    expect(emptyFirst).toBe("hello");
+    expect(emptyCached).toBe("@Bot hi");
+    expect(blankFirst).toBe("@Bot hi");
+    expect(blankCached).toBe("@Bot hi");
+    expect(stripMention("@Bot: hi", botNames)).toBe("hi");
+    expect(stripMention("@Bot, hi", botNames)).toBe("hi");
+    expect(stripMention("@Bot (v2): hi", ["Bot", "Bot (v2)"])).toBe("hi");
   });
 });

@@ -99,3 +99,4 @@ soltask watch TM-1 --until approve,done --timeout 600 --jsonl
 - **Backlog vs drafts:** `list`/`watch --col backlog` exclude drafts; use `draft list`.
 - **`--force` on `create`/`draft send`:** Bypasses offline entry only; structural blockers (hackathon drafter, `implementation`) still fail.
 - **Manual `self-update`:** Bypasses `SOLTASK_AUTO_UPDATE=off`, `CI`, and cache (still skips `local`/`npx`, notifies if read-only); use `--check`/`--dry-run` to inspect.
+- **Manual `skill sync`:** Ignores `CI`, `SOLTASK_SKILL_SYNC=off`, and `skill-sync.json` backoff; pass repeatable `--dir PATH` to sync explicit directories without modifying `skill-sync.json`.

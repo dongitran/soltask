@@ -1145,6 +1145,14 @@ export class ApiClient {
         }
         throw err;
       }
+      if (options.signal?.aborted === true) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore cancel errors when onOpen aborted the stream early.
+        }
+        return;
+      }
     }
 
     if (response.body === null) {

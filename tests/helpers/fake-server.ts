@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { canStart, hackathonDrafters, HACKATHON_DRAFTER_HINT, PRIORITIES, TASK_KINDS, templateOf } from "../../src/domain.js";
+import { MAX_EVENT_CONTENT_BYTES, canStart, hackathonDrafters, HACKATHON_DRAFTER_HINT, PRIORITIES, TASK_KINDS, templateOf, utf8ByteLength } from "../../src/domain.js";
 import type {
   ActivityItem,
   AgentView,
@@ -64,10 +64,12 @@ export interface ScriptedResponse {
   raw?: string | Buffer;
 }
 
-interface StoredTask {
+export interface StoredTask {
   summary: TaskSummary;
   state: TaskState;
   events: NostrEvent[];
+  /** When true, omitted from `GET /api/tasks` list scans (simulating >30d archived tasks), but still served by `GET /api/tasks/:c/:root`. */
+  archived?: boolean;
 }
 
 interface ActiveStream {
@@ -101,6 +103,12 @@ export interface FakeState {
   scripted: Map<string, ScriptedResponse | ScriptedResponse[]>;
   /** Extra headers added to every response (e.g. `x-cli-min-version`). */
   extraHeaders: Record<string, string>;
+  /** When true, the next `POST /api/tasks` creates the task and returns `{ root, key: null }`. */
+  nextCreateKeyNull: boolean;
+  /** When set, the next `PUT /api/tasks/:community/:root/meta` answers with this failure once. */
+  failNextMetaPut: { status: number; body: Record<string, unknown> } | null;
+  /** Optional hook invoked each time `GET /api/stream` accepts a connection (1-based count). */
+  onStreamConnect: ((connectionNumber: number) => void) | null;
 }
 
 export interface FakeServer {
@@ -468,6 +476,9 @@ function makeDefaultState(): FakeState {
     relayUnreachable: false,
     scripted: new Map(),
     extraHeaders: {},
+    nextCreateKeyNull: false,
+    failNextMetaPut: null,
+    onStreamConnect: null,
   };
 }
 
@@ -476,6 +487,7 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
   const state = makeDefaultState();
   const requests: RecordedRequest[] = [];
   const streams = new Set<ActiveStream>();
+  let streamConnectCount = 0;
   let port = 0;
 
   const cookieName = (): string => `task_board_session_${port}`;
@@ -681,6 +693,8 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
 
     // GET /api/stream (SSE)
     if (method === "GET" && path === "/api/stream") {
+      streamConnectCount += 1;
+      state.onStreamConnect?.(streamConnectCount);
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
@@ -720,6 +734,9 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
       const mine = query["mine"];
       const list: TaskSummary[] = [];
       for (const stored of state.tasks.values()) {
+        if (stored.archived === true) {
+          continue;
+        }
         if (stored.summary.community !== communityId) {
           continue;
         }
@@ -787,6 +804,11 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
         return;
       }
       const message = detail !== "" ? `${title}\n\n${detail}` : title;
+      const rootContent = `@${agent.name} ${message}`;
+      if (utf8ByteLength(rootContent) > MAX_EVENT_CONTENT_BYTES) {
+        send(res, 422, { error: "Message exceeds the 65,536-byte UTF-8 limit." }, authHeaders);
+        return;
+      }
       if (templateOf(agent.id, channel.slug) === "hackathons") {
         const [drafter, second] = hackathonDrafters(message);
         if (drafter === undefined || second !== undefined) {
@@ -798,6 +820,8 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
       state.taskSeq[communityId] = seq;
       state.version += 1;
       const root = randomBytes(32).toString("hex");
+      const keyNull = state.nextCreateKeyNull;
+      state.nextCreateKeyNull = false;
       const key = `${state.prefixes[communityId] ?? "T"}-${seq}`;
       const now = NOW();
       const tpl = templateOf(agent.id, channel.slug);
@@ -844,14 +868,14 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
         created_at: now,
         kind: 9,
         tags: [["h", channel.id], ["p", agent.pubkey]],
-        content: `@${agent.name} ${message}`,
+        content: rootContent,
         sig: "0".repeat(128),
       };
       state.tasks.set(`${communityId}:${root}`, { summary, state: taskState, events: [rootEvent] });
       if (typeof draftId === "string") {
         state.drafts.delete(draftId);
       }
-      send(res, 201, { root, key }, authHeaders);
+      send(res, 201, { root, key: keyNull ? null : key }, authHeaders);
       return;
     }
 
@@ -875,6 +899,12 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
         return;
       }
       if (method === "PUT" && action === "meta") {
+        if (state.failNextMetaPut !== null) {
+          const failure = state.failNextMetaPut;
+          state.failNextMetaPut = null;
+          send(res, failure.status, failure.body, authHeaders);
+          return;
+        }
         const data = obj(body);
         const priority = typeof data["priority"] === "string" && (PRIORITIES as readonly string[]).includes(data["priority"])
           ? (data["priority"] as Priority)
@@ -898,7 +928,13 @@ export async function startFakeServer(options: FakeServerOptions = {}): Promise<
       }
       if (method === "POST" && action === "messages") {
         const data = obj(body);
-        const text = typeof data["text"] === "string" && data["text"].trim() !== "" && data["text"].length <= 65_536 ? data["text"] : null;
+        const text =
+          typeof data["text"] === "string" &&
+          data["text"].trim() !== "" &&
+          data["text"].length <= 65_536 &&
+          utf8ByteLength(data["text"]) <= MAX_EVENT_CONTENT_BYTES
+            ? data["text"]
+            : null;
         const mentions = data["mentions"] === undefined ? [] : data["mentions"];
         if (
           text === null ||

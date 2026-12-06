@@ -43,8 +43,8 @@ export class Sandbox {
 }
 
 export interface RunOptions {
-  /** Text piped to stdin. */
-  stdin?: string;
+  /** Text or raw bytes piped to stdin. */
+  stdin?: string | Buffer;
   env?: Record<string, string>;
   platform?: NodeJS.Platform;
   nodeVersion?: string;

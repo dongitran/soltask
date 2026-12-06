@@ -23,6 +23,14 @@ import type {
 } from "../types.js";
 import { nonEmptyString, splitCsvList, stripControls, type JsonObject } from "../util.js";
 import { PROGRAM } from "../version.js";
+import {
+  applyCreatedTaskMeta,
+  assertEventContentBytes,
+  assertSingleLineTitle,
+  parseCreatedTaskResponse,
+  type CreatedTaskResponse,
+} from "./create-helpers.js";
+import { fetchCommunities, waitForLiveCommunities } from "./resolve-task.js";
 
 export const MAX_DRAFT_BYTES = 65_536;
 export const MAX_TITLE_CHARS = 200;
@@ -38,13 +46,12 @@ interface BodyInput {
   text: string;
 }
 
-interface CreatedTaskResponse {
-  root: string;
-  key: string;
-}
-
 interface CreatedDraftResponse {
   id: string;
+}
+
+function titleCaseId(id: string): string {
+  return id.replaceAll("-", " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 async function readStdinText(stream: InputStream, maxBytes: number = MAX_DRAFT_BYTES): Promise<string> {
@@ -131,9 +138,12 @@ function resolveDraftId(ref: string, drafts: readonly Draft[]): Draft {
 async function resolveTargetCommunity(ctx: CommandContext): Promise<string> {
   const configured = ctx.community();
   if (configured !== undefined) {
+    if (ctx.global.waitLive) {
+      await waitForLiveCommunities(ctx, [configured]);
+    }
     return configured;
   }
-  const communities = await ctx.client().communities();
+  const communities = await fetchCommunities(ctx);
   if (communities.length === 1) {
     const only = communities[0];
     if (only !== undefined) {
@@ -273,6 +283,7 @@ export async function cmdDraftShow(ctx: CommandContext): Promise<number> {
 /** `draft create`: creates a new backlog draft in the target community. */
 export async function cmdDraftCreate(ctx: CommandContext): Promise<number> {
   const rawTitle = ctx.opt("title");
+  assertSingleLineTitle(rawTitle);
   const explicitId = ctx.opt("id");
   if (explicitId !== undefined && !DRAFT_ID_RE.test(explicitId)) {
     throw new CliError("--id must be a 16-character base64url draft ID.", { exitCode: EXIT_VALIDATION });
@@ -340,6 +351,7 @@ export async function cmdDraftCreate(ctx: CommandContext): Promise<number> {
 export async function cmdDraftUpdate(ctx: CommandContext): Promise<number> {
   const ref = ctx.positionals[0] ?? "";
   const rawTitle = ctx.opt("title");
+  assertSingleLineTitle(rawTitle);
   const replace = ctx.flag("replace");
   const bodyInput = await readBodyInput(ctx);
 
@@ -474,14 +486,22 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
   const client = ctx.client();
   const drafts = await fetchDrafts(client);
   const draft = resolveDraftId(ref, drafts);
+  if (
+    draft.delivery !== undefined &&
+    (kind !== undefined || channelSelector !== undefined || entrySelector !== undefined)
+  ) {
+    const message = `Draft '${draft.id}' is waiting for delivery confirmation and cannot override --kind, --channel, or --entry. Use '${PROGRAM} draft retry ${draft.id}' instead.`;
+    throw new CliError(message, {
+      exitCode: EXIT_CONFLICT,
+      payload: { ok: false, error: "draft_pending_delivery", message },
+    });
+  }
   const { title, body } = splitDraftBody(draft.body);
   const cleanTitle = title.trim();
   const cleanBody = body.trim();
   validateTaskTextLimits(cleanTitle, cleanBody);
 
-  const communities = ctx.global.waitLive
-    ? (await client.waitUntilLive([draft.community])).communities
-    : await client.communities();
+  const communities = await fetchCommunities(ctx, [draft.community]);
   const communityView = communities.find((community) => community.id === draft.community);
   const channels = communityView?.channels ?? [];
 
@@ -537,6 +557,10 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
     }
   } else {
     effectiveBlockers = [...preflight.blockers];
+  }
+
+  if (preflight.entry !== null) {
+    assertEventContentBytes(preflight.previewText, "Composed task message");
   }
 
   if (!ctx.global.json) {
@@ -619,21 +643,17 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
   }
 
   const createdRes = await client.request<CreatedTaskResponse>("POST", "/api/tasks", { jsonBody: taskPayload });
-  const key = nonEmptyString(createdRes.body.key);
-  const root = nonEmptyString(createdRes.body.root);
-  if (key === undefined || root === undefined) {
-    throw new CliError('Unexpected POST /api/tasks response: "key" or "root" is missing.', {
-      exitCode: EXIT_RUNTIME,
-    });
-  }
-
-  if (shouldSetMeta) {
-    await client.request<{ priority: Priority; labels: string[] }>(
-      "PUT",
-      `/api/tasks/${encodeURIComponent(draft.community)}/${encodeURIComponent(root)}/meta`,
-      { jsonBody: { priority: effectivePriority, labels } },
-    );
-  }
+  const { root, key } = parseCreatedTaskResponse(createdRes.body);
+  const { metaApplied } = await applyCreatedTaskMeta(client, ctx, {
+    community: draft.community,
+    root,
+    key,
+    shouldSetMeta,
+    priority: effectivePriority,
+    labels,
+    actionLabel: `${PROGRAM} draft send ${draft.id}`,
+    draftId: draft.id,
+  });
 
   if (ctx.global.json) {
     emitJson({
@@ -648,10 +668,16 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
       priority: effectivePriority,
       labels,
       warnings,
+      ...(metaApplied === false ? { meta_applied: false } : {}),
     });
-  } else {
+  } else if (key !== null) {
     out(
       `Sent draft ${displayText(draft.id)} as ${displayText(key)} (${displayText(root)}) ` +
+        `in ${displayText(draft.community)} #${displayText(preflight.channel.slug)} -> @${displayText(preflight.entry.name)}`,
+    );
+  } else {
+    out(
+      `Sent draft ${displayText(draft.id)} (${displayText(root)}) ` +
         `in ${displayText(draft.community)} #${displayText(preflight.channel.slug)} -> @${displayText(preflight.entry.name)}`,
     );
   }
@@ -661,6 +687,10 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
 /** `draft retry <DRAFT_ID>`: retries sending a draft that is waiting for delivery confirmation. */
 export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
   const ref = ctx.positionals[0] ?? "";
+  const priority = ctx.opt("priority") as Priority | undefined;
+  const labels = splitCsvList([...ctx.optList("labels"), ...ctx.optList("label")]);
+  validateLabels(labels);
+
   const client = ctx.client();
   const drafts = await fetchDrafts(client);
   const draft = resolveDraftId(ref, drafts);
@@ -681,6 +711,25 @@ export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
   }
   validateTaskTextLimits(cleanTitle, cleanBody);
 
+  let entryName = titleCaseId(draft.delivery.entry);
+  try {
+    const agentsRes = await client.request<AgentsResponse>("GET", "/api/agents", { query: { community: draft.community } });
+    if (Array.isArray(agentsRes.body.agents)) {
+      const matchedEntry = agentsRes.body.agents.find((agent) => agent.id === draft.delivery?.entry);
+      if (matchedEntry !== undefined) {
+        entryName = matchedEntry.name;
+      }
+    }
+  } catch {
+    // Fall back to title-cased entry ID when /api/agents cannot be read.
+  }
+  const messageText = cleanBody !== "" ? `${cleanTitle}\n\n${cleanBody}` : cleanTitle;
+  assertEventContentBytes(`@${entryName} ${messageText}`, "Composed task message");
+
+  const effectivePriority: Priority = priority ?? "normal";
+  const shouldSetMeta = effectivePriority !== "normal" || labels.length > 0;
+  const metaPayload: JsonObject | null = shouldSetMeta ? { priority: effectivePriority, labels } : null;
+
   if (ctx.global.dryRun) {
     const plan: JsonObject = {
       ok: true,
@@ -691,6 +740,7 @@ export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
       delivery: draft.delivery,
       title: cleanTitle,
       body: cleanBody,
+      meta: metaPayload,
     };
     if (ctx.global.json) {
       emitJson(plan);
@@ -699,6 +749,10 @@ export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
         `Dry run: would retry draft ${displayText(draft.id)} in ${displayText(draft.community)} ` +
           `(channel=${displayText(draft.delivery.channel)}, entry=${displayText(draft.delivery.entry)}): ${displayText(cleanTitle)}`,
       );
+      if (metaPayload !== null) {
+        const labelText = labels.length > 0 ? labels.map(displayText).join(", ") : "(none)";
+        out(`Meta: priority=${displayText(effectivePriority)}, labels=${labelText}`);
+      }
     }
     return EXIT_OK;
   }
@@ -713,13 +767,17 @@ export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
       draftId: draft.id,
     },
   });
-  const key = nonEmptyString(createdRes.body.key);
-  const root = nonEmptyString(createdRes.body.root);
-  if (key === undefined || root === undefined) {
-    throw new CliError('Unexpected POST /api/tasks response: "key" or "root" is missing.', {
-      exitCode: EXIT_RUNTIME,
-    });
-  }
+  const { root, key } = parseCreatedTaskResponse(createdRes.body);
+  const { metaApplied } = await applyCreatedTaskMeta(client, ctx, {
+    community: draft.community,
+    root,
+    key,
+    shouldSetMeta,
+    priority: effectivePriority,
+    labels,
+    actionLabel: `${PROGRAM} draft retry ${draft.id}`,
+    draftId: draft.id,
+  });
 
   if (ctx.global.json) {
     emitJson({
@@ -729,9 +787,14 @@ export async function cmdDraftRetry(ctx: CommandContext): Promise<number> {
       root,
       community: draft.community,
       delivery: draft.delivery,
+      priority: effectivePriority,
+      labels,
+      ...(metaApplied === false ? { meta_applied: false } : {}),
     });
-  } else {
+  } else if (key !== null) {
     out(`Retried draft ${displayText(draft.id)} -> ${displayText(key)} (${displayText(root)}) in ${displayText(draft.community)}`);
+  } else {
+    out(`Retried draft ${displayText(draft.id)} -> (${displayText(root)}) in ${displayText(draft.community)}`);
   }
   return EXIT_OK;
 }
@@ -765,6 +828,12 @@ const DRAFT_SEND_OPTIONS: Readonly<Record<string, OptionSpec>> = {
   labels: { type: "string", placeholder: "CSV", multiple: true, description: "Comma-separated labels to apply after creation" },
   label: { type: "string", placeholder: "LABEL", multiple: true, description: "Label to apply after creation (repeatable)" },
   force: { type: "boolean", description: "Bypass soft preflight blockers such as an offline entry agent" },
+};
+
+const DRAFT_RETRY_OPTIONS: Readonly<Record<string, OptionSpec>> = {
+  priority: { type: "string", placeholder: "LEVEL", choices: PRIORITIES, description: "Initial task priority" },
+  labels: { type: "string", placeholder: "CSV", multiple: true, description: "Comma-separated labels to apply after creation" },
+  label: { type: "string", placeholder: "LABEL", multiple: true, description: "Label to apply after creation (repeatable)" },
 };
 
 const draftSubcommands: readonly CommandSpec[] = [
@@ -817,7 +886,8 @@ const draftSubcommands: readonly CommandSpec[] = [
   {
     name: "retry",
     summary: "Retry sending a draft that is waiting for delivery confirmation",
-    usage: "draft retry <DRAFT_ID>",
+    usage: "draft retry <DRAFT_ID> [--priority P] [--labels L] [--label L]",
+    options: DRAFT_RETRY_OPTIONS,
     positionals: { min: 1, max: 1 },
     handler: cmdDraftRetry,
   },

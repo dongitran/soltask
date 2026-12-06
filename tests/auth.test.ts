@@ -1,4 +1,4 @@
-import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EXIT_AUTH, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
@@ -150,6 +150,118 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       expect(winLogin.code).toBe(EXIT_OK);
       expect(winLogin.stderr).toContain("Windows ACLs");
     });
+
+    it("validates profile/communities/unlock before saving, resolves relative --nsec-file via cwd, checks POSIX mode, rejects invalid UTF-8 stdin, persists -c, drops stale community on origin switch, and sanitizes text output", async () => {
+      // 1. Non-object profile or non-array communities rejected before saveConfig
+      fake.state.scripted.set("POST /api/session", {
+        status: 200,
+        headers: { "set-cookie": `${fake.cookieName}=sid1; Path=/` },
+        body: { pubkey: TEST_PUBKEY, profile: "not-an-object", communities: [], unlock: "u".repeat(43) },
+      });
+      const badProfile = await run(["login", "--server", fake.url, "--nsec-stdin"], sandbox, { stdin: TEST_NSEC });
+      expect(badProfile.code).toBe(EXIT_RUNTIME);
+      expect(sandbox.config()).toBeUndefined();
+
+      fake.state.scripted.set("POST /api/session", {
+        status: 200,
+        headers: { "set-cookie": `${fake.cookieName}=sid2; Path=/` },
+        body: { pubkey: TEST_PUBKEY, profile: { name: "User", picture: null }, communities: "bad", unlock: "u".repeat(43) },
+      });
+      const badCommunities = await run(["login", "--server", fake.url, "--nsec-stdin"], sandbox, { stdin: TEST_NSEC });
+      expect(badCommunities.code).toBe(EXIT_RUNTIME);
+      expect(sandbox.config()).toBeUndefined();
+
+      // 2. Server-supplied unlock with unsafe header chars rejected before saveConfig
+      fake.state.scripted.set("POST /api/session", {
+        status: 200,
+        headers: { "set-cookie": `${fake.cookieName}=sid3; Path=/` },
+        body: { pubkey: TEST_PUBKEY, profile: { name: "User", picture: null }, communities: [], unlock: "bad\r\nheader" },
+      });
+      const badUnlock = await run(["login", "--server", fake.url, "--nsec-stdin"], sandbox, { stdin: TEST_NSEC });
+      expect(badUnlock.code).toBe(EXIT_RUNTIME);
+      expect(sandbox.config()).toBeUndefined();
+      fake.state.scripted.delete("POST /api/session");
+
+      // 3. Invalid UTF-8 bytes on stdin rejected cleanly
+      const badUtf8 = await run(["login", "--server", fake.url, "--nsec-stdin"], sandbox, {
+        stdin: Buffer.from([0xff, 0xfe, 0xfd]),
+      });
+      expect(badUtf8.code).toBe(EXIT_VALIDATION);
+      expect(badUtf8.stderr).toContain("UTF-8");
+
+      // 4. Relative --nsec-file resolved against io.cwd in both dry-run and live, with POSIX mode warning
+      const subDir = join(sandbox.dir, "keys");
+      mkdirSync(subDir, { recursive: true });
+      const relFile = join(subDir, "secret.nsec");
+      writeFileSync(relFile, `${TEST_NSEC}\n`);
+      if (process.platform !== "win32") {
+        chmodSync(relFile, 0o644);
+      }
+      const dryRel = await run(["login", "--server", fake.url, "--nsec-file", "secret.nsec", "--dry-run"], sandbox, {
+        cwd: subDir,
+      });
+      expect(dryRel.code).toBe(EXIT_OK);
+      if (process.platform !== "win32") {
+        expect(dryRel.stderr).toContain("chmod 600");
+      }
+
+      const liveRel = await run(["login", "--server", fake.url, "--nsec-file", "secret.nsec", "-c", "team"], sandbox, {
+        cwd: subDir,
+      });
+      expect(liveRel.code).toBe(EXIT_OK);
+      if (process.platform !== "win32") {
+        expect(liveRel.stderr).toContain("chmod 600");
+      }
+      expect(sandbox.config()?.["community"]).toBe("team");
+
+      // Restricting permissions to 0600 silences key file warning
+      if (process.platform !== "win32") {
+        chmodSync(relFile, 0o600);
+        const quietRel = await run(["login", "--server", fake.url, "--nsec-file", "secret.nsec", "--dry-run"], sandbox, {
+          cwd: subDir,
+        });
+        expect(quietRel.code).toBe(EXIT_OK);
+        expect(quietRel.stderr).toBe("");
+      }
+
+      // 5. Invalid -c community fails with EXIT_VALIDATION and revokes server session
+      const sessionsBefore = fake.state.sessions.size;
+      const badComm = await run(["login", "--server", fake.url, "--nsec-stdin", "-c", "ghost"], sandbox, {
+        stdin: TEST_NSEC,
+      });
+      expect(badComm.code).toBe(EXIT_VALIDATION);
+      expect(fake.state.sessions.size).toBe(sessionsBefore);
+
+      // 6. Switching to a different server origin drops stale saved community not in new server's communities
+      const other = await startFakeServer();
+      try {
+        other.state.me = {
+          pubkey: TEST_PUBKEY,
+          profile: { name: "Other User", picture: null },
+          communities: [{ id: "alpha", role: "member", relay: "wss://relay.example.com/alpha" }],
+        };
+        const switched = await run(["login", "--server", other.url, "--nsec-stdin"], sandbox, { stdin: TEST_NSEC });
+        expect(switched.code).toBe(EXIT_OK);
+        expect(sandbox.config()?.["community"]).toBeUndefined();
+      } finally {
+        await other.close();
+      }
+
+      // 7. Sanitizes pubkey, role, and configPath in text output
+      fake.state.scripted.set("POST /api/session", {
+        status: 200,
+        headers: { "set-cookie": `${fake.cookieName}=sid4; Path=/` },
+        body: {
+          pubkey: "abcd\x1b[31m12345678",
+          profile: { name: null, picture: null },
+          communities: [{ id: "team", role: "owner\x1b[31m", relay: "wss://relay.example.com/team" }],
+          unlock: "u".repeat(43),
+        },
+      });
+      const dirtyOut = await run(["login", "--server", fake.url, "--nsec-stdin"], sandbox, { stdin: TEST_NSEC });
+      expect(dirtyOut.code).toBe(EXIT_OK);
+      expect(dirtyOut.stdout).not.toContain("\x1b");
+    });
   });
 
   describe("whoami / auth whoami", () => {
@@ -184,11 +296,19 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       expect(minimal.stdout).toContain("Name: (unnamed)");
       expect(minimal.stdout).toContain("Communities: (none)");
 
-      // Malformed /api/me response
+      // Malformed /api/me response (missing fields or non-object profile)
       fake.state.scripted.set("GET /api/me", { status: 200, body: { broken: true } });
       const badMe = await run(["whoami"], sandbox);
       expect(badMe.code).toBe(EXIT_RUNTIME);
       expect(badMe.stderr).toContain("Unexpected /api/me response");
+
+      fake.state.scripted.set("GET /api/me", {
+        status: 200,
+        body: { pubkey: TEST_PUBKEY, profile: null, communities: [] },
+      });
+      const nullProfile = await run(["whoami"], sandbox);
+      expect(nullProfile.code).toBe(EXIT_RUNTIME);
+      expect(nullProfile.stderr).toContain("profile");
     });
 
     it("refuses to send saved session to a different --server origin, while allowing explicit env credentials", async () => {
@@ -341,6 +461,29 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       const badCfgDoc = await run(["doctor"], sandbox);
       expect(badCfgDoc.code).toBe(EXIT_AUTH);
       expect(badCfgDoc.stdout).toContain("[FAIL] config:");
+    });
+
+    it("persists rotated session cookies during doctor and fails when zero communities are configured", async () => {
+      await signIn(fake, sandbox);
+
+      fake.state.nextRenewSessionId = "doctor_rotated_cookie_1";
+      const renewed = await run(["doctor", "--json"], sandbox);
+      expect(renewed.code).toBe(EXIT_OK);
+      expect(sandbox.config()?.["cookie_value"]).toBe("doctor_rotated_cookie_1");
+
+      // Subsequent authenticated command works with rotated cookie
+      const afterDoctor = await run(["whoami"], sandbox);
+      expect(afterDoctor.code).toBe(EXIT_OK);
+
+      // Zero communities -> [FAIL] (non-vacuous)
+      fake.state.communities = [];
+      const emptyComms = await run(["doctor"], sandbox);
+      expect(emptyComms.code).toBe(EXIT_RUNTIME);
+      expect(emptyComms.stdout).toContain("[FAIL] communities:");
+
+      const emptyCommsJson = await run(["doctor", "--json"], sandbox);
+      expect(emptyCommsJson.code).toBe(EXIT_RUNTIME);
+      expect(JSON.parse(emptyCommsJson.stdout)).toMatchObject({ ok: false });
     });
   });
 });

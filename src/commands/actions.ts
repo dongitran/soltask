@@ -5,12 +5,12 @@ import {
   HACKATHON_DRAFTER_HINT,
   PRIORITIES,
   TEMPLATES,
+  cardTagsOf,
   composeActionPost,
   createNameResolver,
   hackathonDrafters,
   preflightNewTask,
   resolveAgent,
-  resolveTaskRef,
   splitDraftBody,
   type NameResolver,
 } from "../domain.js";
@@ -30,9 +30,19 @@ import type {
   TaskKindId,
   TaskListResponse,
   TaskReason,
+  TemplateId,
   TemplateInfo,
 } from "../types.js";
-import { splitCsvList, type JsonObject } from "../util.js";
+import { nonEmptyString, splitCsvList, type JsonObject } from "../util.js";
+import { PROGRAM } from "../version.js";
+import {
+  applyCreatedTaskMeta,
+  assertEventContentBytes,
+  assertSingleLineTitle,
+  parseCreatedTaskResponse,
+  type CreatedTaskResponse,
+} from "./create-helpers.js";
+import { fetchCommunities, resolveTaskDetail } from "./resolve-task.js";
 
 const MAX_TITLE_CHARS = 200;
 const MAX_BODY_CHARS = 60_000;
@@ -48,11 +58,6 @@ const DRAFT_ID_RE = /^[\w-]{16}$/;
 const TASK_KIND_CHOICES: readonly TaskKindId[] = ["brainstorm", "canon", "hackathons", "implementation", "bug", "ask"];
 const DECISION_CHOICES = ["accepted", "rejected", "done"] as const;
 type DecisionKind = (typeof DECISION_CHOICES)[number];
-
-interface CreateTaskResponse {
-  root: string;
-  key: string;
-}
 
 interface EventIdResponse {
   id: string;
@@ -155,13 +160,21 @@ async function readRequiredText(ctx: CommandContext, base: string, maxChars: num
   return trimmed;
 }
 
-async function readOptionalText(ctx: CommandContext, base: string, maxChars: number): Promise<string | undefined> {
-  const { raw } = await readRawTextSource(ctx, base, maxChars * 4);
-  if (raw === undefined) {
+async function readOptionalText(
+  ctx: CommandContext,
+  base: string,
+  maxChars: number,
+  options: { allowEmpty?: boolean } = {},
+): Promise<string | undefined> {
+  const { source, raw } = await readRawTextSource(ctx, base, maxChars * 4);
+  if (raw === undefined || source === null) {
     return undefined;
   }
   const trimmed = raw.trim();
   if (trimmed === "") {
+    if (options.allowEmpty === false) {
+      throw new CliError(`--${base} cannot be empty.`, { exitCode: EXIT_VALIDATION });
+    }
     return undefined;
   }
   if (trimmed.length > maxChars) {
@@ -170,11 +183,9 @@ async function readOptionalText(ctx: CommandContext, base: string, maxChars: num
   return trimmed;
 }
 
-async function resolveCreateCommunity(ctx: CommandContext, client: ApiClient): Promise<CommunityView> {
+async function resolveCreateCommunity(ctx: CommandContext): Promise<CommunityView> {
   const requested = ctx.community();
-  const communities = ctx.global.waitLive
-    ? (await client.waitUntilLive(requested === undefined ? undefined : [requested])).communities
-    : await client.communities();
+  const communities = await fetchCommunities(ctx, requested === undefined ? undefined : [requested]);
 
   if (requested !== undefined) {
     const match = communities.find((c) => c.id === requested);
@@ -200,31 +211,8 @@ async function resolveCreateCommunity(ctx: CommandContext, client: ApiClient): P
 }
 
 async function loadTaskDetail(ctx: CommandContext, ref: string): Promise<{ client: ApiClient; detail: TaskDetailResponse }> {
-  const client = ctx.client();
-  const explicitCommunity = ctx.community();
-  let communityIds: string[];
-  if (ctx.global.waitLive) {
-    const waited = await client.waitUntilLive(explicitCommunity === undefined ? undefined : [explicitCommunity]);
-    communityIds = explicitCommunity === undefined ? waited.communities.map((c) => c.id) : [explicitCommunity];
-  } else if (explicitCommunity !== undefined) {
-    communityIds = [explicitCommunity];
-  } else {
-    const communities = await client.communities();
-    communityIds = communities.map((c) => c.id);
-  }
-
-  const lists = await Promise.all(
-    communityIds.map(async (community) => {
-      const res = await client.request<TaskListResponse>("GET", "/api/tasks", { query: { community } });
-      return res.body.tasks;
-    }),
-  );
-  const summary = resolveTaskRef(ref, lists.flat());
-  const detailRes = await client.request<TaskDetailResponse>(
-    "GET",
-    `/api/tasks/${encodeURIComponent(summary.community)}/${encodeURIComponent(summary.root)}`,
-  );
-  return { client, detail: detailRes.body };
+  const { client, detail } = await resolveTaskDetail(ctx, ref);
+  return { client, detail };
 }
 
 async function loadAgents(client: ApiClient, community: string): Promise<AgentView[]> {
@@ -259,6 +247,7 @@ function checkComposedMessage(text: string, unavailable: string | undefined): vo
       exitCode: EXIT_VALIDATION,
     });
   }
+  assertEventContentBytes(text);
 }
 
 function resolveMentions(selectors: readonly string[], agents: readonly AgentView[]): string[] {
@@ -331,10 +320,45 @@ function resolveCardId(ctx: CommandContext, task: TaskDetailResponse["task"]): s
   throw new CliError(`Task ${task.key} has no open approval card.`, { exitCode: EXIT_CONFLICT });
 }
 
+async function checkApprovalEligibility(
+  ctx: CommandContext,
+  client: ApiClient,
+  task: TaskDetailResponse["task"],
+  explicitCard: string | undefined,
+  force: boolean,
+): Promise<void> {
+  if (explicitCard !== undefined || force) {
+    return;
+  }
+  const approveReason = task.state.reason?.type === "approve" ? task.state.reason : undefined;
+  if (approveReason === undefined || task.forMe) {
+    return;
+  }
+  const cfgPubkey = client.session?.source === "config" ? nonEmptyString(ctx.config()["pubkey"]) : undefined;
+  const myPubkey = cfgPubkey !== undefined && HEX64.test(cfgPubkey) ? cfgPubkey.toLowerCase() : (await client.me()).pubkey.toLowerCase();
+  const { names } = await loadDirectory(client, task.community);
+  const waitingOn = approveReason.forWho.map((actor) => names.name(actor));
+  const waitingClause = waitingOn.length > 0 ? ` Waiting on: ${waitingOn.join(", ")}.` : "";
+  const alreadyApproved = task.state.approvals.some((pk) => pk.toLowerCase() === myPubkey);
+  if (alreadyApproved) {
+    const message = `You have already approved task ${task.key}.${waitingClause} Pass --force to override.`;
+    throw new CliError(message, {
+      exitCode: EXIT_CONFLICT,
+      payload: { ok: false, error: "already_approved", message, waiting_on: waitingOn },
+    });
+  }
+  const message = `You are not an eligible approver for task ${task.key}.${waitingClause} Pass --force to override.`;
+  throw new CliError(message, {
+    exitCode: EXIT_CONFLICT,
+    payload: { ok: false, error: "not_eligible_approver", message, waiting_on: waitingOn },
+  });
+}
+
 /** `create`: preflights and creates a task, optionally applying priority/labels metadata and deleting a promoted draft. */
 export async function cmdCreate(ctx: CommandContext): Promise<number> {
   const { global: g } = ctx;
   const titleOpt = ctx.opt("title");
+  assertSingleLineTitle(titleOpt);
   const maxReadBytes = (titleOpt === undefined ? MAX_MESSAGE_CHARS : MAX_BODY_CHARS) * 4;
   const bodySource = await readRawTextSource(ctx, "body", maxReadBytes);
 
@@ -383,7 +407,7 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
   const force = ctx.flag("force");
 
   const client = ctx.client();
-  const communityView = await resolveCreateCommunity(ctx, client);
+  const communityView = await resolveCreateCommunity(ctx);
   const [agents, tasksRes] = await Promise.all([
     loadAgents(client, communityView.id),
     client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: communityView.id } }),
@@ -426,6 +450,13 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
         }
       }
     }
+  }
+
+  if (preflight.entry !== null) {
+    assertEventContentBytes(preflight.previewText, "Composed task message");
+  } else {
+    const rawMsg = body !== "" ? `${title}\n\n${body}` : title;
+    assertEventContentBytes(rawMsg, "Task content");
   }
 
   const ready = blockers.length === 0 && preflight.channel !== null && preflight.entry !== null;
@@ -472,7 +503,9 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
       out(`Dry run: create task in ${displayText(communityView.id)}${targetChannel}${targetEntry}`);
       out(`Preview: ${displayText(preflight.previewText)}`);
       if (meta !== null) {
-        out(`Meta: priority=${effectivePriority}, labels=${labels.length > 0 ? labels.join(", ") : "(none)"}`);
+        out(
+          `Meta: priority=${displayText(effectivePriority)}, labels=${labels.length > 0 ? labels.map(displayText).join(", ") : "(none)"}`,
+        );
       }
       for (const blocker of blockers) {
         errOut(`Blocker: ${displayText(blocker)}`);
@@ -489,18 +522,24 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
     });
   }
 
-  const createdRes = await client.request<CreateTaskResponse>("POST", "/api/tasks", { jsonBody: payload });
-  const created = createdRes.body;
-
-  if (needsMeta && meta !== null) {
-    await client.request("PUT", taskEndpoint(communityView.id, created.root, "meta"), { jsonBody: meta });
-  }
+  const createdRes = await client.request<CreatedTaskResponse>("POST", "/api/tasks", { jsonBody: payload });
+  const { root, key } = parseCreatedTaskResponse(createdRes.body);
+  const { metaApplied } = await applyCreatedTaskMeta(client, ctx, {
+    community: communityView.id,
+    root,
+    key,
+    shouldSetMeta: needsMeta,
+    priority: effectivePriority,
+    labels,
+    actionLabel: `${PROGRAM} create`,
+    ...(draftId === undefined ? {} : { draftId }),
+  });
 
   if (g.json) {
     emitJson({
       ok: true,
-      key: created.key,
-      root: created.root,
+      key,
+      root,
       community: communityView.id,
       channel: preflight.channel.slug,
       entry: preflight.entry.id,
@@ -508,10 +547,16 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
       priority: effectivePriority,
       labels,
       warnings,
+      ...(metaApplied === false ? { meta_applied: false } : {}),
     });
+  } else if (key !== null) {
+    out(
+      `Created ${displayText(key)} (${displayText(root)}) in ${displayText(communityView.id)} ` +
+        `#${displayText(preflight.channel.slug)} -> @${displayText(preflight.entry.name)}`,
+    );
   } else {
     out(
-      `Created ${displayText(created.key)} (${displayText(created.root)}) in ${displayText(communityView.id)} ` +
+      `Created task (${displayText(root)}) in ${displayText(communityView.id)} ` +
         `#${displayText(preflight.channel.slug)} -> @${displayText(preflight.entry.name)}`,
     );
   }
@@ -530,6 +575,9 @@ export async function cmdReply(ctx: CommandContext): Promise<number> {
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
+  if (parent !== undefined && !detail.events.some((ev) => ev.id.toLowerCase() === parent)) {
+    throw new CliError(`Parent event ${parent} does not belong to task ${task.key}.`, { exitCode: EXIT_VALIDATION });
+  }
 
   let finalText = text;
   let mentions: string[] = [];
@@ -545,10 +593,13 @@ export async function cmdReply(ctx: CommandContext): Promise<number> {
     finalText = composed.text;
     const explicitMentions = mentionSelectors.length > 0 ? resolveMentions(mentionSelectors, agents) : [];
     mentions = mergeMentions(composed.mentions, explicitMentions);
-  } else if (mentionSelectors.length > 0) {
-    const needsAgents = mentionSelectors.some((item) => !HEX64.test(item));
-    const agents = needsAgents ? await loadAgents(client, task.community) : [];
-    mentions = resolveMentions(mentionSelectors, agents);
+  } else {
+    assertEventContentBytes(finalText);
+    if (mentionSelectors.length > 0) {
+      const needsAgents = mentionSelectors.some((item) => !HEX64.test(item));
+      const agents = needsAgents ? await loadAgents(client, task.community) : [];
+      mentions = resolveMentions(mentionSelectors, agents);
+    }
   }
 
   const payload: JsonObject = {
@@ -646,11 +697,14 @@ export async function cmdApprove(ctx: CommandContext): Promise<number> {
   if (cardOpt !== undefined) {
     validateHex64("card", cardOpt);
   }
+  const force = ctx.flag("force");
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
   const cardId = resolveCardId(ctx, task);
+  await checkApprovalEligibility(ctx, client, task, cardOpt, force);
   const approveReason = task.state.reason?.type === "approve" ? task.state.reason : undefined;
+  const approvalsCount = task.state.approvals.length;
   const payload = { card: cardId };
 
   if (g.dryRun) {
@@ -665,13 +719,16 @@ export async function cmdApprove(ctx: CommandContext): Promise<number> {
         card: cardId,
         ...(approveReason?.level === undefined ? {} : { level: approveReason.level }),
         ...(approveReason?.need === undefined ? {} : { need: approveReason.need }),
+        approvals_count: approvalsCount,
         payload,
       });
     } else {
       const details = [
         `card ${displayText(cardId)}`,
-        ...(approveReason?.level === undefined ? [] : [`risk=${approveReason.level}`]),
-        ...(approveReason?.need === undefined ? [] : [`need=${approveReason.need}`]),
+        ...(approveReason?.level === undefined ? [] : [`risk=${displayText(approveReason.level)}`]),
+        ...(approveReason?.need === undefined
+          ? [`approvals=${approvalsCount}`]
+          : [`approvals=${approvalsCount}/${displayText(approveReason.need)}`]),
       ];
       out(`Dry run: would approve ${displayText(task.key)} (${details.join(", ")}).`);
     }
@@ -683,9 +740,27 @@ export async function cmdApprove(ctx: CommandContext): Promise<number> {
   });
 
   if (g.json) {
-    emitJson({ ok: true, id: res.body.id, key: task.key, root: task.root, community: task.community, card: cardId });
+    emitJson({
+      ok: true,
+      id: res.body.id,
+      key: task.key,
+      root: task.root,
+      community: task.community,
+      card: cardId,
+      ...(approveReason?.level === undefined ? {} : { level: approveReason.level }),
+      ...(approveReason?.need === undefined ? {} : { need: approveReason.need }),
+      approvals_count: approvalsCount,
+    });
   } else {
-    out(`Approved ${displayText(task.key)} (card ${displayText(cardId)}, event ${displayText(res.body.id)})`);
+    const details = [
+      `card ${displayText(cardId)}`,
+      ...(approveReason?.level === undefined ? [] : [`risk=${displayText(approveReason.level)}`]),
+      ...(approveReason?.need === undefined
+        ? [`approvals=${approvalsCount}`]
+        : [`approvals=${approvalsCount}/${displayText(approveReason.need)}`]),
+      `event ${displayText(res.body.id)}`,
+    ];
+    out(`Approved ${displayText(task.key)} (${details.join(", ")})`);
   }
   return EXIT_OK;
 }
@@ -698,11 +773,13 @@ export async function cmdReject(ctx: CommandContext): Promise<number> {
   if (cardOpt !== undefined) {
     validateHex64("card", cardOpt);
   }
+  const force = ctx.flag("force");
   const reason = await readRequiredText(ctx, "reason", MAX_SHORT_REASON_CHARS);
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
   const cardId = resolveCardId(ctx, task);
+  await checkApprovalEligibility(ctx, client, task, cardOpt, force);
   const payload = { card: cardId, reason };
 
   if (g.dryRun) {
@@ -740,20 +817,7 @@ export async function cmdReject(ctx: CommandContext): Promise<number> {
 export async function cmdPublish(ctx: CommandContext): Promise<number> {
   const { global: g } = ctx;
   const ref = requireTaskRef(ctx);
-  const rawChange = ctx.opt("change");
-  let changeText: string | undefined;
-  if (rawChange !== undefined) {
-    const trimmed = rawChange.trim();
-    if (trimmed === "") {
-      throw new CliError("--change cannot be empty.", { exitCode: EXIT_VALIDATION });
-    }
-    if (trimmed.length > MAX_MESSAGE_CHARS) {
-      throw new CliError(`--change must be at most ${MAX_MESSAGE_CHARS.toLocaleString("en-US")} characters.`, {
-        exitCode: EXIT_VALIDATION,
-      });
-    }
-    changeText = trimmed;
-  }
+  const changeText = await readOptionalText(ctx, "change", MAX_MESSAGE_CHARS, { allowEmpty: false });
   const toOpt = ctx.opt("to");
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
@@ -825,6 +889,7 @@ export async function cmdDecide(ctx: CommandContext): Promise<number> {
   const { names } = await loadDirectory(client, task.community);
   const targetReason = task.state.reason ?? syntheticReason("decide", "person");
   const composed = composeActionPost(decision, task, targetReason, names, reason);
+  checkComposedMessage(composed.text, composed.unavailable);
   const payload = { text: composed.text, mentions: [] as string[] };
 
   if (g.dryRun) {
@@ -885,8 +950,10 @@ export async function cmdNudge(ctx: CommandContext): Promise<number> {
     const agent = resolveAgent(toOpt, agents);
     targetReason = syntheticReason("nudge", agent.id);
   } else if (force) {
-    const templateInfo: TemplateInfo = TEMPLATES[task.template];
-    const stallNudge = templateInfo.stall?.nudge;
+    const templateInfo: TemplateInfo | undefined = Object.hasOwn(TEMPLATES, task.template)
+      ? TEMPLATES[task.template as TemplateId]
+      : undefined;
+    const stallNudge = templateInfo?.stall?.nudge;
     if (stallNudge === undefined) {
       throw new CliError(
         `Task ${task.key} has no open nudge reason and template '${task.template}' has no stall nudge agent; pass --to <AGENT>.`,
@@ -1045,31 +1112,32 @@ export async function cmdUnblock(ctx: CommandContext): Promise<number> {
 }
 
 function selectResolveEvent(task: TaskDetailResponse["task"], events: readonly NostrEvent[], agents: readonly AgentView[]): string {
-  const agentPubkeys = new Set<string>();
+  const nonMachineAgentPubkeys = new Set<string>();
+  const allAgentPubkeys = new Set<string>();
   for (const agent of agents) {
     if (agent.pubkey !== null) {
-      agentPubkeys.add(agent.pubkey.toLowerCase());
+      const pk = agent.pubkey.toLowerCase();
+      allAgentPubkeys.add(pk);
+      if (agent.kind.toLowerCase() !== "machine") {
+        nonMachineAgentPubkeys.add(pk);
+      }
     }
   }
+  const rootLower = task.root.toLowerCase();
   const newestFirst = events
     .map((ev, index) => ({ ev, index }))
-    .filter(({ ev }) => ev.kind === 9)
+    .filter(({ ev }) => ev.kind === 9 && ev.id.toLowerCase() !== rootLower && cardTagsOf(ev).length === 0)
     .sort((a, b) => b.ev.created_at - a.ev.created_at || b.index - a.index)
     .map(({ ev }) => ev);
 
-  const rootLower = task.root.toLowerCase();
-  const requesterLower = task.requester?.toLowerCase() ?? null;
-  const agentAuthored = newestFirst.find(
-    (ev) =>
-      agentPubkeys.has(ev.pubkey.toLowerCase()) ||
-      (ev.id.toLowerCase() !== rootLower && (requesterLower === null || ev.pubkey.toLowerCase() !== requesterLower)),
-  );
-  const nonRoot = newestFirst.find((ev) => ev.id.toLowerCase() !== rootLower);
-  const selected = agentAuthored ?? nonRoot ?? newestFirst[0];
-  if (selected === undefined) {
-    throw new CliError(`Task ${task.key} has no message event to resolve.`, { exitCode: EXIT_CONFLICT });
+  const nonMachineAnswer = newestFirst.find((ev) => nonMachineAgentPubkeys.has(ev.pubkey.toLowerCase()));
+  const anyAgentAnswer = nonMachineAnswer ?? newestFirst.find((ev) => allAgentPubkeys.has(ev.pubkey.toLowerCase()));
+  if (anyAgentAnswer === undefined) {
+    throw new CliError("No agent answer found to resolve; pass --event <EVENT_ID> to override.", {
+      exitCode: EXIT_CONFLICT,
+    });
   }
-  return selected.id;
+  return anyAgentAnswer.id;
 }
 
 /** `resolve`: marks an answer event as resolved (auto-selecting the newest agent message when `--event` is omitted). */
@@ -1087,6 +1155,11 @@ export async function cmdResolve(ctx: CommandContext): Promise<number> {
     const matched = detail.events.find((ev) => ev.id.toLowerCase() === explicitEvent);
     if (matched === undefined) {
       throw new CliError(`Event ${explicitEvent} does not belong to task ${task.key}.`, { exitCode: EXIT_VALIDATION });
+    }
+    if (matched.kind !== 9) {
+      throw new CliError(`Event ${explicitEvent} is not a message event (kind ${matched.kind}).`, {
+        exitCode: EXIT_VALIDATION,
+      });
     }
     eventId = matched.id;
   } else {
@@ -1236,15 +1309,19 @@ const ANSWER_OPTIONS: Readonly<Record<string, OptionSpec>> = {
 
 const APPROVE_OPTIONS: Readonly<Record<string, OptionSpec>> = {
   card: { type: "string", placeholder: "EVENT_ID", description: "Explicit 64-hex approval card event ID" },
+  force: { type: "boolean", description: "Bypass local approver eligibility guard" },
 };
 
 const REJECT_OPTIONS: Readonly<Record<string, OptionSpec>> = {
   ...SHORT_REASON_OPTIONS,
   card: { type: "string", placeholder: "EVENT_ID", description: "Explicit 64-hex approval card event ID" },
+  force: { type: "boolean", description: "Bypass local approver eligibility guard" },
 };
 
 const PUBLISH_OPTIONS: Readonly<Record<string, OptionSpec>> = {
   change: { type: "string", placeholder: "TEXT", description: "Request a change instead of publishing" },
+  "change-file": { type: "string", placeholder: "PATH", description: "Read change request text from a UTF-8 file" },
+  "change-stdin": { type: "boolean", description: "Read change request text from stdin" },
   to: { type: "string", placeholder: "AGENT", description: "Target agent selector when no open publish reason exists" },
 };
 
@@ -1296,7 +1373,7 @@ export const actionCommands: readonly CommandSpec[] = [
   {
     name: "approve",
     summary: "Approve an open task approval card",
-    usage: "approve <TASK_REF> [--card EVENT_ID]",
+    usage: "approve <TASK_REF> [--card EVENT_ID] [--force]",
     options: APPROVE_OPTIONS,
     positionals: { min: 1, max: 1 },
     handler: cmdApprove,
@@ -1304,7 +1381,7 @@ export const actionCommands: readonly CommandSpec[] = [
   {
     name: "reject",
     summary: "Reject an open task approval card with a reason",
-    usage: "reject <TASK_REF> (--reason TEXT | --reason-file PATH | --reason-stdin) [--card EVENT_ID]",
+    usage: "reject <TASK_REF> (--reason TEXT | --reason-file PATH | --reason-stdin) [--card EVENT_ID] [--force]",
     options: REJECT_OPTIONS,
     positionals: { min: 1, max: 1 },
     handler: cmdReject,
@@ -1312,7 +1389,7 @@ export const actionCommands: readonly CommandSpec[] = [
   {
     name: "publish",
     summary: "Send publish or request a change at the publish stage",
-    usage: "publish <TASK_REF> [--change TEXT] [--to AGENT]",
+    usage: "publish <TASK_REF> [--change TEXT | --change-file PATH | --change-stdin] [--to AGENT]",
     options: PUBLISH_OPTIONS,
     positionals: { min: 1, max: 1 },
     handler: cmdPublish,

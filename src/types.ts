@@ -117,7 +117,8 @@ export interface TaskSummary {
   community: string;
   root: string;
   channel: string;
-  template: TemplateId;
+  /** Workflow template slug (may include server-defined templates beyond built-in `TemplateId` values). */
+  template: string;
   title: string;
   requester: string | null;
   col: ColumnId;

@@ -3,15 +3,19 @@ import type { CommandContext, CommandSpec } from "../context.js";
 import { REASONS } from "../domain.js";
 import { CliError, EXIT_AUTH, EXIT_OK, EXIT_VALIDATION, EXIT_WATCH_STOPPED } from "../errors.js";
 import { displayText, emitJsonLine, errOut, formatTimestamp, out } from "../output.js";
-import type { ColumnId, ReasonType, TaskDetailResponse, TaskSummary } from "../types.js";
+import type { ColumnId, ReasonType, TaskDetailResponse, TaskListResponse, TaskSummary } from "../types.js";
 import { splitCsvList, utcNowIso } from "../util.js";
-import { parseColumnFilter, resolveTaskAcrossCommunities } from "./read.js";
+import { PROGRAM } from "../version.js";
+import { parseColumnFilter } from "./read.js";
+import { resolveTaskTarget, waitForLiveCommunities } from "./resolve-task.js";
 
 const ALL_COLUMNS: readonly ColumnId[] = ["backlog", "queued", "working", "needs", "shipping", "done", "canceled"];
 const COLUMN_SET: ReadonlySet<string> = new Set(ALL_COLUMNS);
 const REASON_SET: ReadonlySet<string> = new Set(Object.keys(REASONS));
 const INITIAL_BACKOFF_MS = 200;
 const MAX_BACKOFF_MS = 2_000;
+const MAX_RETRY_AFTER_MS = 60_000;
+const MAX_TIMEOUT_SECONDS = 2_147_483;
 
 type UntilMatcher =
   | { readonly kind: "col"; readonly col: ColumnId }
@@ -22,10 +26,12 @@ type UntilMatcher =
 function parseUntilConditions(rawItems: readonly string[]): {
   matchers: UntilMatcher[];
   allowsCanceled: boolean;
+  includesBacklog: boolean;
 } {
   const tokens = splitCsvList(rawItems);
   const matchers: UntilMatcher[] = [];
   let allowsCanceled = false;
+  let includesBacklog = false;
 
   for (const raw of tokens) {
     const colon = raw.indexOf(":");
@@ -42,6 +48,9 @@ function parseUntilConditions(rawItems: readonly string[]): {
         const col = lower as ColumnId;
         if (col === "canceled") {
           allowsCanceled = true;
+        }
+        if (col === "backlog") {
+          includesBacklog = true;
         }
         matchers.push({ kind: "col", col });
         continue;
@@ -78,6 +87,9 @@ function parseUntilConditions(rawItems: readonly string[]): {
       if (col === "canceled") {
         allowsCanceled = true;
       }
+      if (col === "backlog") {
+        includesBacklog = true;
+      }
       matchers.push({ kind: "col", col });
     } else if (REASON_SET.has(lower)) {
       matchers.push({ kind: "reason", reason: lower as ReasonType });
@@ -89,7 +101,7 @@ function parseUntilConditions(rawItems: readonly string[]): {
     }
   }
 
-  return { matchers, allowsCanceled };
+  return { matchers, allowsCanceled, includesBacklog };
 }
 
 function parseTimeoutSeconds(raw: string | undefined): { seconds: number; ms: number } | null {
@@ -100,6 +112,9 @@ function parseTimeoutSeconds(raw: string | undefined): { seconds: number; ms: nu
   const seconds = Number(trimmed);
   if (trimmed === "" || !Number.isFinite(seconds) || seconds <= 0) {
     throw new CliError("--timeout must be a positive number of seconds.", { exitCode: EXIT_VALIDATION });
+  }
+  if (seconds > MAX_TIMEOUT_SECONDS) {
+    throw new CliError(`--timeout must be at most ${MAX_TIMEOUT_SECONDS} seconds.`, { exitCode: EXIT_VALIDATION });
   }
   return { seconds, ms: Math.max(1, Math.round(seconds * 1000)) };
 }
@@ -138,25 +153,28 @@ function emitTaskUpdate(task: TaskSummary, jsonl: boolean): void {
   }
   const stagePart = task.stage !== null ? `/${displayText(task.stage)}` : "";
   const reasonPart =
-    task.reason !== undefined ? ` (${task.reason.type}: ${displayText(task.reason.label)})` : "";
+    task.reason !== undefined ? ` (${displayText(task.reason.type)}: ${displayText(task.reason.label)})` : "";
   out(
-    `[${formatTimestamp(task.last)}] ${displayText(task.key)} [${task.col}${stagePart}] ${displayText(task.title)}${reasonPart}`,
+    `[${formatTimestamp(task.last)}] ${displayText(task.key)} [${displayText(task.col)}${stagePart}] ${displayText(task.title)}${reasonPart}`,
   );
 }
 
 function emitCanceledStop(task: TaskSummary, jsonl: boolean): void {
+  const message = `Watch stopped: ${displayText(task.key)} was canceled.`;
   if (jsonl) {
     emitJsonLine({
       ok: false,
       event: "stopped",
       error: "task_canceled",
+      message,
+      exit_code: EXIT_WATCH_STOPPED,
       key: task.key,
       community: task.community,
       root: task.root,
       col: task.col,
     });
   } else {
-    errOut(`Watch stopped: ${displayText(task.key)} was canceled.`);
+    errOut(message);
   }
 }
 
@@ -176,46 +194,27 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 /** `watch [TASK_REF] [--until CONDITIONS] [--col COLS] [--timeout SEC] [--jsonl]` */
 async function cmdWatch(ctx: CommandContext): Promise<number> {
-  const { matchers: untilMatchers, allowsCanceled } = parseUntilConditions(ctx.optList("until"));
+  const { matchers: untilMatchers, allowsCanceled, includesBacklog } = parseUntilConditions(ctx.optList("until"));
   const { cols: colFilter } = parseColumnFilter(ctx.optList("col"));
   const timeout = parseTimeoutSeconds(ctx.opt("timeout"));
   const jsonl = ctx.flag("jsonl") || ctx.global.json;
   const includeTyping = ctx.flag("include-typing");
   const sleepFn = ctx.io.sleepFn ?? defaultSleep;
+  const addJitter = ctx.io.sleepFn === undefined;
+
+  if (!jsonl && (includesBacklog || colFilter?.has("backlog") === true)) {
+    errOut(`Note: Backlog items are stored as drafts and do not stream over SSE; run '${PROGRAM} draft list' to view them.`);
+  }
 
   const client = ctx.client();
   const configuredCommunity = ctx.community();
   const taskRef = ctx.positionals[0];
-  let target: { community: string; root: string; key: string } | null = null;
 
-  if (taskRef !== undefined) {
-    const resolved = await resolveTaskAcrossCommunities(ctx, taskRef);
-    target = { community: resolved.task.community, root: resolved.task.root, key: resolved.task.key };
-    const detail = await client.request<TaskDetailResponse>(
-      "GET",
-      `/api/tasks/${encodeURIComponent(target.community)}/${encodeURIComponent(target.root)}`,
-    );
-    const current = detail.body.task;
-    if (untilMatchers.length > 0) {
-      if (matchesUntil(current, untilMatchers)) {
-        emitTaskUpdate(current, jsonl);
-        return EXIT_OK;
-      }
-      if (!allowsCanceled && current.col === "canceled") {
-        emitTaskUpdate(current, jsonl);
-        emitCanceledStop(current, jsonl);
-        return EXIT_WATCH_STOPPED;
-      }
-    }
-  } else if (ctx.global.waitLive) {
-    await client.waitUntilLive(configuredCommunity !== undefined ? [configuredCommunity] : undefined);
-  }
-
-  const communityFilter = target?.community ?? configuredCommunity;
   const controller = new AbortController();
-  const stop: { reason: "timeout" | "signal" | null; signal: NodeJS.Signals | null } = {
+  const stop: { reason: "timeout" | "signal" | "early_exit" | null; signal: NodeJS.Signals | null; exitCode: number } = {
     reason: null,
     signal: null,
+    exitCode: EXIT_OK,
   };
 
   const onSignal = (sig: NodeJS.Signals): void => {
@@ -239,13 +238,130 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
   }
 
   const isAborted = (): boolean => controller.signal.aborted;
+  const triggerEarlyExit = (code: number): void => {
+    if (stop.reason === null) {
+      stop.reason = "early_exit";
+      stop.exitCode = code;
+      controller.abort(new Error("early_exit"));
+    }
+  };
+
+  let target: { community: string; root: string; key: string } | null = null;
+  let lastEmittedVersion: number | null = null;
   let backoffMs = INITIAL_BACKOFF_MS;
 
   try {
+    // Bound initial task resolution and --wait-live by the same AbortController/timeout/signals.
+    try {
+      if (taskRef !== undefined) {
+        const resolved = await resolveTaskTarget(ctx, taskRef, { signal: controller.signal });
+        target = { community: resolved.task.community, root: resolved.task.root, key: resolved.task.key };
+        const current =
+          resolved.detail?.task ??
+          (
+            await client.request<TaskDetailResponse>(
+              "GET",
+              `/api/tasks/${encodeURIComponent(target.community)}/${encodeURIComponent(target.root)}`,
+              { signal: controller.signal },
+            )
+          ).body.task;
+        lastEmittedVersion = current.version;
+        if (untilMatchers.length > 0) {
+          if (matchesUntil(current, untilMatchers)) {
+            emitTaskUpdate(current, jsonl);
+            return EXIT_OK;
+          }
+          if (!allowsCanceled && current.col === "canceled") {
+            emitTaskUpdate(current, jsonl);
+            emitCanceledStop(current, jsonl);
+            return EXIT_WATCH_STOPPED;
+          }
+        }
+      } else if (ctx.global.waitLive) {
+        await waitForLiveCommunities(ctx, configuredCommunity !== undefined ? [configuredCommunity] : undefined, {
+          signal: controller.signal,
+        });
+      }
+    } catch (err) {
+      if (!isAborted()) {
+        throw err;
+      }
+    }
+
+    const communityFilter = target?.community ?? configuredCommunity;
+
+    const evaluateTargetTask = (task: TaskSummary, onlyIfNewer: boolean): number | null => {
+      const isNewer = lastEmittedVersion === null || task.version > lastEmittedVersion;
+      const matched = untilMatchers.length > 0 && matchesUntil(task, untilMatchers);
+      const canceledStop = untilMatchers.length > 0 && task.col === "canceled" && !allowsCanceled;
+
+      const shouldDisplay = (colFilter === null || colFilter.has(task.col)) && (!onlyIfNewer || isNewer);
+      if (shouldDisplay) {
+        emitTaskUpdate(task, jsonl);
+        lastEmittedVersion = Math.max(lastEmittedVersion ?? task.version, task.version);
+      }
+      if (matched) {
+        if (!shouldDisplay) {
+          emitTaskUpdate(task, jsonl);
+          lastEmittedVersion = Math.max(lastEmittedVersion ?? task.version, task.version);
+        }
+        return EXIT_OK;
+      }
+      if (canceledStop) {
+        if (!shouldDisplay) {
+          emitTaskUpdate(task, jsonl);
+          lastEmittedVersion = Math.max(lastEmittedVersion ?? task.version, task.version);
+        }
+        emitCanceledStop(task, jsonl);
+        return EXIT_WATCH_STOPPED;
+      }
+      return null;
+    };
+
+    const onOpen = async (): Promise<void> => {
+      backoffMs = INITIAL_BACKOFF_MS;
+      if (isAborted()) {
+        return;
+      }
+      if (target !== null) {
+        const detail = await client.request<TaskDetailResponse>(
+          "GET",
+          `/api/tasks/${encodeURIComponent(target.community)}/${encodeURIComponent(target.root)}`,
+          { signal: controller.signal },
+        );
+        const exitNow = evaluateTargetTask(detail.body.task, true);
+        if (exitNow !== null) {
+          triggerEarlyExit(exitNow);
+        }
+        return;
+      }
+      if (untilMatchers.length > 0) {
+        const targetIds =
+          communityFilter !== undefined
+            ? [communityFilter]
+            : (await client.communities(controller.signal)).map((community) => community.id);
+        const lists = await Promise.all(
+          targetIds.map(async (id) => {
+            const res = await client.request<TaskListResponse>("GET", "/api/tasks", {
+              query: { community: id },
+              signal: controller.signal,
+            });
+            return res.body.tasks;
+          }),
+        );
+        const matchedTask = lists.flat().find((task) => matchesUntil(task, untilMatchers));
+        if (matchedTask !== undefined) {
+          emitTaskUpdate(matchedTask, jsonl);
+          triggerEarlyExit(EXIT_OK);
+        }
+      }
+    };
+
     while (!isAborted()) {
-      let nextDelayMs = backoffMs;
+      const jitter = addJitter ? Math.floor(Math.random() * Math.min(200, Math.max(1, Math.floor(backoffMs * 0.25)))) : 0;
+      let nextDelayMs = Math.min(MAX_BACKOFF_MS, backoffMs + jitter);
       try {
-        for await (const ev of client.streamEvents({ signal: controller.signal })) {
+        for await (const ev of client.streamEvents({ signal: controller.signal, onOpen })) {
           if (isAborted()) {
             break;
           }
@@ -267,7 +383,7 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
                 });
               } else {
                 out(
-                  `[${formatTimestamp(Math.floor(now.getTime() / 1000))}] status ${displayText(ev.data.community)}: ${ev.data.state}`,
+                  `[${formatTimestamp(Math.floor(now.getTime() / 1000))}] status ${displayText(ev.data.community)}: ${displayText(ev.data.state)}`,
                 );
               }
               break;
@@ -304,35 +420,39 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
                 if (ev.data.community !== target.community || ev.data.root !== target.root) {
                   break;
                 }
-              } else if (communityFilter !== undefined && ev.data.community !== communityFilter) {
+                const detail = await client.request<TaskDetailResponse>(
+                  "GET",
+                  `/api/tasks/${encodeURIComponent(ev.data.community)}/${encodeURIComponent(ev.data.root)}`,
+                  { signal: controller.signal },
+                );
+                const exitNow = evaluateTargetTask(detail.body.task, true);
+                if (exitNow !== null) {
+                  return exitNow;
+                }
                 break;
               }
 
+              if (communityFilter !== undefined && ev.data.community !== communityFilter) {
+                break;
+              }
               const detail = await client.request<TaskDetailResponse>(
                 "GET",
                 `/api/tasks/${encodeURIComponent(ev.data.community)}/${encodeURIComponent(ev.data.root)}`,
-                { signal: controller.signal },
+                { signal: controller.signal, allowStatuses: [404] },
               );
+              if (detail.status === 404) {
+                break;
+              }
               const task = detail.body.task;
               const shouldDisplay = colFilter === null || colFilter.has(task.col);
               if (shouldDisplay) {
                 emitTaskUpdate(task, jsonl);
               }
-
-              if (untilMatchers.length > 0) {
-                if (matchesUntil(task, untilMatchers)) {
-                  if (!shouldDisplay) {
-                    emitTaskUpdate(task, jsonl);
-                  }
-                  return EXIT_OK;
+              if (untilMatchers.length > 0 && matchesUntil(task, untilMatchers)) {
+                if (!shouldDisplay) {
+                  emitTaskUpdate(task, jsonl);
                 }
-                if (target !== null && task.col === "canceled" && !allowsCanceled) {
-                  if (!shouldDisplay) {
-                    emitTaskUpdate(task, jsonl);
-                  }
-                  emitCanceledStop(task, jsonl);
-                  return EXIT_WATCH_STOPPED;
-                }
+                return EXIT_OK;
               }
               break;
             }
@@ -346,7 +466,7 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
           throw err;
         }
         if (err instanceof CliError && err.retryAfter !== null && err.retryAfter > 0) {
-          nextDelayMs = Math.min(MAX_BACKOFF_MS, err.retryAfter * 1000);
+          nextDelayMs = Math.min(MAX_RETRY_AFTER_MS, err.retryAfter * 1000);
         }
       }
 
@@ -363,11 +483,16 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
       backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
     }
   } finally {
+    controller.abort();
     if (timer !== undefined) {
       clearTimeout(timer);
     }
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
+  }
+
+  if (stop.reason === "early_exit") {
+    return stop.exitCode;
   }
 
   if (stop.reason === "timeout") {
@@ -380,6 +505,7 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
           event: "timeout",
           error: "watch_timeout",
           message: msg,
+          exit_code: EXIT_WATCH_STOPPED,
           ...(target !== null ? { key: target.key, community: target.community, root: target.root } : {}),
         });
       } else {
@@ -391,15 +517,18 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
   }
 
   if (stop.reason === "signal") {
+    const message = `Watch stopped (${stop.signal ?? "interrupted"}).`;
     if (jsonl) {
       emitJsonLine({
         ok: false,
         event: "stopped",
         error: "interrupted",
+        message,
+        exit_code: EXIT_WATCH_STOPPED,
         signal: stop.signal,
       });
     } else {
-      errOut(`Watch stopped (${stop.signal ?? "interrupted"}).`);
+      errOut(message);
     }
     return EXIT_WATCH_STOPPED;
   }

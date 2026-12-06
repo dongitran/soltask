@@ -6,6 +6,7 @@ import type {
   ColumnId,
   ColumnInfo,
   DraftDelivery,
+  NostrEvent,
   PersonView,
   Priority,
   ReasonInfo,
@@ -37,6 +38,20 @@ export const MAX_EVENT_CONTENT_BYTES = 65_536;
 /** UTF-8 byte length of `text`. */
 export function utf8ByteLength(text: string): number {
   return Buffer.byteLength(text, "utf8");
+}
+
+const CARD_TAG_RE = /-card$|^merge-review$/;
+
+/** Returns unique card-related tag names (`*-card` or `merge-review`) carried by a Nostr event. */
+export function cardTagsOf(ev: Pick<NostrEvent, "tags">): string[] {
+  const tags: string[] = [];
+  for (const tag of ev.tags) {
+    const name = tag[0];
+    if (typeof name === "string" && CARD_TAG_RE.test(name) && !tags.includes(name)) {
+      tags.push(name);
+    }
+  }
+  return tags;
 }
 
 export const TEMPLATES = {

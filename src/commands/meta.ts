@@ -1,9 +1,10 @@
 import type { CommandContext, CommandSpec, OptionSpec } from "../context.js";
-import { PRIORITIES, resolveTaskRef } from "../domain.js";
+import { PRIORITIES } from "../domain.js";
 import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { displayText, emitJson, out } from "../output.js";
-import type { Priority, TaskDetailResponse, TaskListResponse, TaskSummary } from "../types.js";
+import type { Priority } from "../types.js";
 import { splitCsvList, type JsonObject } from "../util.js";
+import { resolveTaskDetail } from "./resolve-task.js";
 
 const MAX_LABELS = 10;
 const MAX_LABEL_LEN = 40;
@@ -66,34 +67,8 @@ export async function cmdMeta(ctx: CommandContext): Promise<number> {
     throw new CliError("--remove-label requires at least one non-empty label.", { exitCode: EXIT_VALIDATION });
   }
 
-  const client = ctx.client();
-  const targetCommunity = ctx.community();
-  let allTasks: TaskSummary[];
-
-  if (targetCommunity !== undefined) {
-    if (ctx.global.waitLive) {
-      await client.waitUntilLive([targetCommunity]);
-    }
-    const listRes = await client.request<TaskListResponse>("GET", "/api/tasks", {
-      query: { community: targetCommunity },
-    });
-    allTasks = listRes.body.tasks;
-  } else {
-    const communities = ctx.global.waitLive ? (await client.waitUntilLive()).communities : await client.communities();
-    const lists = await Promise.all(
-      communities.map((community) =>
-        client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: community.id } }),
-      ),
-    );
-    allTasks = lists.flatMap((res) => res.body.tasks);
-  }
-
-  const matched = resolveTaskRef(ref, allTasks);
-  const detailRes = await client.request<TaskDetailResponse>(
-    "GET",
-    `/api/tasks/${encodeURIComponent(matched.community)}/${encodeURIComponent(matched.root)}`,
-  );
-  const task = detailRes.body.task;
+  const { client, detail } = await resolveTaskDetail(ctx, ref);
+  const task = detail.task;
 
   const isUpdate = optPriority !== undefined || hasLabels || clearLabels || hasAddLabels || hasRemoveLabels;
   if (!isUpdate) {

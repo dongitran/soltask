@@ -473,12 +473,97 @@ describe("task creation and workflow action commands", () => {
       );
       expect(badPriority.code).toBe(EXIT_VALIDATION);
       expect(badPriority.stderr).toContain("--priority must be one of");
+
+      // P2-5: multiline explicit --title rejected
+      const multiLineTitle = await run(
+        ["create", "--community", "team", "--kind", "brainstorm", "--title", "Line 1\nLine 2"],
+        sandbox,
+      );
+      expect(multiLineTitle.code).toBe(EXIT_VALIDATION);
+      expect(multiLineTitle.stderr).toContain("single line");
+
+      // P0-3: multi-byte UTF-8 body exceeding 65,536 bytes fails before --dry-run reports ok:true
+      const utf8Heavy = "ệ".repeat(21_845); // 21,845 chars (< 60,000), 65,535 bytes -> composed > 65,536
+      const dryUtf8 = await run(
+        ["create", "--community", "team", "--kind", "brainstorm", "--title", "UTF8", "--body", utf8Heavy, "--dry-run"],
+        sandbox,
+      );
+      expect(dryUtf8.code).toBe(EXIT_VALIDATION);
+      expect(dryUtf8.stderr).toContain("65,536");
+    });
+
+    it("handles key:null create responses (P0-2), partial PUT /meta failures (P1-6), and sanitizes labels in dry-run text", async () => {
+      // Sanitize labels in dry-run text output
+      const dirtyLabelDry = await run(
+        ["create", "--community", "team", "--kind", "brainstorm", "--title", "Clean", "--label", "bad\x1b[31mlabel", "--dry-run"],
+        sandbox,
+      );
+      expect(dirtyLabelDry.code).toBe(EXIT_OK);
+      expect(dirtyLabelDry.stdout).not.toContain("\x1b");
+
+      // P0-2: POST /api/tasks returns key: null
+      fake.state.nextCreateKeyNull = true;
+      const keyNullJson = await run(
+        ["create", "--community", "team", "--kind", "brainstorm", "--title", "Null key task", "--priority", "high", "--json"],
+        sandbox,
+      );
+      expect(keyNullJson.code).toBe(EXIT_OK);
+      expect(JSON.parse(keyNullJson.stdout)).toMatchObject({
+        ok: true,
+        key: null,
+        community: "team",
+        meta_applied: false,
+      });
+      expect(fake.requests.some((r) => r.method === "PUT" && r.path.endsWith("/meta"))).toBe(false);
+
+      fake.state.nextCreateKeyNull = true;
+      const keyNullText = await run(
+        ["create", "--community", "team", "--kind", "brainstorm", "--title", "Null key text", "--priority", "urgent"],
+        sandbox,
+      );
+      expect(keyNullText.code).toBe(EXIT_OK);
+      expect(keyNullText.stderr).toContain("without assigning a key");
+      expect(keyNullText.stderr).toContain("skipped applying priority/labels");
+
+      // P1-6: PUT /meta fails after POST /api/tasks 201 -> non-retryable structured partial error
+      fake.state.failNextMetaPut = { status: 500, body: { error: "meta_boom" } };
+      const metaFail = await run(
+        [
+          "create",
+          "--community",
+          "team",
+          "--kind",
+          "brainstorm",
+          "--title",
+          "Partial meta failure",
+          "--priority",
+          "high",
+          "--label",
+          "ops",
+          "--json",
+        ],
+        sandbox,
+      );
+      expect(metaFail.code).toBe(EXIT_RUNTIME);
+      const failDoc = JSON.parse(metaFail.stdout) as Record<string, unknown>;
+      expect(failDoc).toMatchObject({
+        ok: false,
+        error: "meta_update_failed",
+        partial: true,
+        created: true,
+        community: "team",
+        retryable: false,
+      });
+      expect(typeof failDoc["key"]).toBe("string");
+      expect(typeof failDoc["root"]).toBe("string");
+      expect(String(failDoc["message"])).toContain("Do NOT re-run");
+      expect(String(failDoc["message"])).toContain("soltask meta");
     });
   });
 
   describe("reply", () => {
     it("posts replies via --text, --text-file, --text-stdin with mentions, parent, and dry-run", async () => {
-      const parentId = "44".repeat(32);
+      const parentId = CARD_1;
       const res = await run(
         [
           "reply",
@@ -609,6 +694,16 @@ describe("task creation and workflow action commands", () => {
       expect(badParent.code).toBe(EXIT_VALIDATION);
       expect(badParent.stderr).toContain("64-character hex");
 
+      // P1-11: --parent event ID must belong to the task's thread
+      const missingParent = await run(["reply", "TM-1", "--text", "ok", "--parent", "44".repeat(32)], sandbox);
+      expect(missingParent.code).toBe(EXIT_VALIDATION);
+      expect(missingParent.stderr).toContain("does not belong");
+
+      // P0-3: multi-byte UTF-8 > 65,536 bytes fails even in --dry-run
+      const utf8Reply = await run(["reply", "TM-1", "--text", "ệ".repeat(21_846), "--dry-run"], sandbox);
+      expect(utf8Reply.code).toBe(EXIT_VALIDATION);
+      expect(utf8Reply.stderr).toContain("65,536");
+
       const emptyRef = await run(["reply", "   ", "--text", "ok"], sandbox);
       expect(emptyRef.code).toBe(EXIT_VALIDATION);
       expect(emptyRef.stderr).toContain("Task reference cannot be empty");
@@ -695,6 +790,10 @@ describe("task creation and workflow action commands", () => {
       // Unavailable agent -> EXIT_CONFLICT
       fake.state.agents["team"]!.find((a) => a.id === "brainstorm-lead")!.pubkey = null;
       expect((await run(["answer", "TM-1", "--text", "No key"], sandbox)).code).toBe(EXIT_CONFLICT);
+
+      // P0-3: UTF-8 > 65,536 bytes fails in --dry-run
+      fake.state.agents["team"]!.find((a) => a.id === "brainstorm-lead")!.pubkey = TEST_AGENT_BRAINSTORM_PUBKEY;
+      expect((await run(["answer", "TM-1", "--text", "ệ".repeat(21_845), "--dry-run"], sandbox)).code).toBe(EXIT_VALIDATION);
     });
   });
 
@@ -724,18 +823,20 @@ describe("task creation and workflow action commands", () => {
         card: CARD_1,
         level: "HIGH",
         need: 2,
+        approvals_count: 0,
         payload: { card: CARD_1 },
       });
       const dryText = await run(["approve", "TM-1", "--dry-run"], sandbox);
       expect(dryText.code).toBe(EXIT_OK);
       expect(dryText.stdout).toContain(CARD_1);
       expect(dryText.stdout).toContain("HIGH");
+      expect(dryText.stdout).toContain("0/2");
       expect(fake.requests.some((r) => r.method === "POST" && r.path.endsWith("/approve"))).toBe(false);
 
-      // Execute directly with empty stdin (zero interactive confirmation!)
+      // Execute directly with empty stdin (zero interactive confirmation!) and surface risk/approvals
       const textRes = await run(["approve", "TM-1"], sandbox, { stdin: "" });
       expect(textRes.code).toBe(EXIT_OK);
-      expect(textRes.stdout).toMatch(new RegExp(`^Approved TM-1 \\(card ${CARD_1}, event [0-9a-f]{64}\\)\\n$`));
+      expect(textRes.stdout).toMatch(new RegExp(`^Approved TM-1 \\(card ${CARD_1}, risk=HIGH, approvals=0/2, event [0-9a-f]{64}\\)\\n$`));
       expect(fake.lastRequest("POST", `/api/tasks/team/${ROOT_1}/approve`)?.body).toEqual({ card: CARD_1 });
 
       // Now TM-1 has no open card -> EXIT_CONFLICT
@@ -765,6 +866,52 @@ describe("task creation and workflow action commands", () => {
 
       // Invalid --card -> EXIT_VALIDATION
       expect((await run(["approve", "TM-1", "--card", "bad"], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      // P1-1: forMe=false eligibility guard -> not_eligible_approver vs already_approved, bypassed by --force or explicit --card
+      const card3 = "56".repeat(32);
+      const tm2 = fake.state.tasks.get(`team:${ROOT_2}`)!;
+      tm2.summary.forMe = false;
+      tm2.state.approvals = [];
+      setTaskReason("team", ROOT_2, {
+        type: "approve",
+        label: "Approve",
+        at: Math.floor(Date.now() / 1000),
+        by: TEST_MACHINE_PUBKEY,
+        forWho: [TEST_OTHER_PUBKEY],
+        cardId: card3,
+        need: 2,
+        level: "HIGH",
+      });
+
+      const notEligible = await run(["approve", "TM-2", "--json"], sandbox);
+      expect(notEligible.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(notEligible.stdout)).toMatchObject({
+        ok: false,
+        error: "not_eligible_approver",
+        waiting_on: ["Reviewer One"],
+      });
+      expect(JSON.parse(notEligible.stdout)["message"]).toContain("--force");
+
+      // Already approved -> already_approved
+      tm2.state.approvals = [TEST_PUBKEY];
+      const alreadyApproved = await run(["approve", "TM-2", "--json"], sandbox);
+      expect(alreadyApproved.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(alreadyApproved.stdout)).toMatchObject({
+        ok: false,
+        error: "already_approved",
+        waiting_on: ["Reviewer One"],
+      });
+
+      // --force overrides the eligibility guard and surfaces approvals_count=1, level, need
+      const forcedApprove = await run(["approve", "TM-2", "--force", "--json"], sandbox);
+      expect(forcedApprove.code).toBe(EXIT_OK);
+      expect(JSON.parse(forcedApprove.stdout)).toMatchObject({
+        ok: true,
+        card: card3,
+        level: "HIGH",
+        need: 2,
+        approvals_count: 1,
+      });
     });
   });
 
@@ -825,6 +972,26 @@ describe("task creation and workflow action commands", () => {
       expect((await run(["reject", "TM-1", "--reason", "r".repeat(2_001)], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["reject", "TM-1", "--reason", "a", "--reason-stdin"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["reject", "TM-1", "--reason", "ok", "--card", "xyz"], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      // P1-1: reject also enforces forMe eligibility guard unless --force or --card
+      const card3 = "67".repeat(32);
+      const tm2 = fake.state.tasks.get(`team:${ROOT_2}`)!;
+      tm2.summary.forMe = false;
+      tm2.state.approvals = [];
+      setTaskReason("team", ROOT_2, {
+        type: "approve",
+        label: "Approve",
+        at: Math.floor(Date.now() / 1000),
+        by: TEST_MACHINE_PUBKEY,
+        forWho: [TEST_OTHER_PUBKEY],
+        cardId: card3,
+      });
+      const rejectNotElig = await run(["reject", "TM-2", "--reason", "Wait", "--json"], sandbox);
+      expect(rejectNotElig.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(rejectNotElig.stdout)).toMatchObject({ ok: false, error: "not_eligible_approver" });
+
+      const rejectForced = await run(["reject", "TM-2", "--reason", "Override", "--force", "--json"], sandbox);
+      expect(rejectForced.code).toBe(EXIT_OK);
     });
   });
 
@@ -890,6 +1057,32 @@ describe("task creation and workflow action commands", () => {
       // Unavailable agent -> EXIT_CONFLICT
       fake.state.agents["team"]!.find((a) => a.id === "agent-lead")!.pubkey = null;
       expect((await run(["publish", "TM-2", "--to", "agent-lead"], sandbox)).code).toBe(EXIT_CONFLICT);
+
+      // P1-13 & P0-3: publish --change-file, --change-stdin, and UTF-8 65,536-byte validation
+      fake.state.agents["team"]!.find((a) => a.id === "agent-lead")!.pubkey = TEST_AGENT_LEAD_PUBKEY;
+      const changeFile = join(sandbox.dir, "change.txt");
+      writeFileSync(changeFile, "Add retry backoff metric.\n");
+      const fromFile = await run(["publish", "TM-2", "--to", "agent-lead", "--change-file", changeFile, "--json"], sandbox);
+      expect(fromFile.code).toBe(EXIT_OK);
+      expect(JSON.parse(fromFile.stdout)).toMatchObject({
+        ok: true,
+        action: "change",
+        text: "@Agent Lead Add retry backoff metric.",
+      });
+
+      const fromStdin = await run(["publish", "TM-2", "--to", "agent-lead", "--change-stdin", "--json"], sandbox, {
+        stdin: "Update alert thresholds.\n",
+      });
+      expect(fromStdin.code).toBe(EXIT_OK);
+      expect(JSON.parse(fromStdin.stdout)).toMatchObject({
+        ok: true,
+        action: "change",
+        text: "@Agent Lead Update alert thresholds.",
+      });
+
+      expect(
+        (await run(["publish", "TM-2", "--to", "agent-lead", "--change", "ệ".repeat(21_845), "--dry-run"], sandbox)).code,
+      ).toBe(EXIT_VALIDATION);
     });
   });
 
@@ -945,6 +1138,10 @@ describe("task creation and workflow action commands", () => {
       expect((await run(["decide", "TM-1", "accepted"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["decide", "TM-1", "accepted", "--reason", "x".repeat(65_001)], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["decide", "TM-1"], sandbox)).code).toBe(EXIT_VALIDATION);
+      // P0-3: UTF-8 > 65,536 bytes fails in --dry-run
+      expect((await run(["decide", "TM-1", "accepted", "--reason", "ệ".repeat(21_845), "--dry-run"], sandbox)).code).toBe(
+        EXIT_VALIDATION,
+      );
     });
   });
 
@@ -1002,6 +1199,15 @@ describe("task creation and workflow action commands", () => {
 
       // --force on template without stall.nudge (TM-2 is "agent" template) -> EXIT_CONFLICT
       expect((await run(["nudge", "TM-2", "--force"], sandbox)).code).toBe(EXIT_CONFLICT);
+
+      // Live P0: --force on server-defined unknown template (`remediation`, `incident`) returns clean EXIT_CONFLICT (no TypeError!)
+      const tm2Stored = fake.state.tasks.get(`team:${ROOT_2}`)!;
+      tm2Stored.summary.template = "remediation";
+      const unknownTplNudge = await run(["nudge", "TM-2", "--force"], sandbox);
+      expect(unknownTplNudge.code).toBe(EXIT_CONFLICT);
+      expect(unknownTplNudge.stderr).toContain("remediation");
+      expect(unknownTplNudge.stderr).not.toContain("TypeError");
+      tm2Stored.summary.template = "agent";
 
       // --to overrides cleanly + dry-run
       const byTo = await run(["nudge", "TM-2", "--to", "hackathon-lead", "--dry-run", "--json"], sandbox);
@@ -1147,26 +1353,53 @@ describe("task creation and workflow action commands", () => {
 
       // Validation & unavailable agent
       expect((await run(["unblock", "TM-1"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["unblock", "TM-1", "--text", "ệ".repeat(21_845), "--dry-run"], sandbox)).code).toBe(EXIT_VALIDATION);
       fake.state.agents["team"]!.find((a) => a.id === "brainstorm-lead")!.pubkey = null;
       expect((await run(["unblock", "TM-1", "--text", "No key"], sandbox)).code).toBe(EXIT_CONFLICT);
     });
   });
 
   describe("resolve", () => {
-    it("auto-selects newest agent kind-9 event, supports fallbacks, explicit --event, and dry-run", async () => {
-      // Add a newer kind-7 reaction on TM-1 to prove resolve skips non-kind-9 events and picks card1 (machine-agent)
+    it("strictly prioritizes non-machine agent replies, excludes card events and human/root fallbacks, validates kind-9 on --event, and supports dry-run", async () => {
+      const now = Math.floor(Date.now() / 1000);
       const tm1 = fake.state.tasks.get(`team:${ROOT_1}`)!;
+      // Tag card1 as a real approval-card event so auto-selection MUST exclude it!
+      tm1.events[1]!.tags.push(["save-card", "1"]);
+      // Add an older non-machine agent answer and a newer machine agent non-card note + a newer kind-7 reaction
+      const agentAnswerId = "75".repeat(32);
+      const machineNoteId = "76".repeat(32);
       const reactionEv: NostrEvent = {
         id: "77".repeat(32),
         pubkey: TEST_PUBKEY,
-        created_at: Math.floor(Date.now() / 1000) + 10,
+        created_at: now + 10,
         kind: 7,
-        tags: [["h", "ch-brainstorm"], ["e", CARD_1]],
+        tags: [["h", "ch-brainstorm"], ["e", agentAnswerId]],
         content: "👍",
         sig: "0".repeat(128),
       };
-      tm1.events.push(reactionEv);
+      tm1.events.push(
+        {
+          id: agentAnswerId,
+          pubkey: TEST_AGENT_BRAINSTORM_PUBKEY, // non-machine agent
+          created_at: now - 50,
+          kind: 9,
+          tags: [["h", "ch-brainstorm"], ["e", ROOT_1, "", "reply"]],
+          content: "Here is the brainstorm brief answer.",
+          sig: "0".repeat(128),
+        },
+        {
+          id: machineNoteId,
+          pubkey: TEST_MACHINE_PUBKEY, // machine agent (newer, non-card)
+          created_at: now - 20,
+          kind: 9,
+          tags: [["h", "ch-brainstorm"], ["e", ROOT_1, "", "reply"]],
+          content: "Merged MR !12.",
+          sig: "0".repeat(128),
+        },
+        reactionEv,
+      );
 
+      // Priority 1: newest non-machine agent kind-9 event beats newer machine agent note and approval card
       const dryJson = await run(["resolve", "TM-1", "--dry-run", "--json"], sandbox);
       expect(dryJson.code).toBe(EXIT_OK);
       expect(JSON.parse(dryJson.stdout)).toEqual({
@@ -1176,8 +1409,8 @@ describe("task creation and workflow action commands", () => {
         key: "TM-1",
         root: ROOT_1,
         community: "team",
-        event: CARD_1,
-        payload: { event: CARD_1 },
+        event: agentAnswerId,
+        payload: { event: agentAnswerId },
       });
       const dryText = await run(["resolve", "TM-1", "--dry-run"], sandbox);
       expect(dryText.code).toBe(EXIT_OK);
@@ -1185,56 +1418,58 @@ describe("task creation and workflow action commands", () => {
 
       const textRes = await run(["resolve", "TM-1"], sandbox);
       expect(textRes.code).toBe(EXIT_OK);
-      expect(textRes.stdout).toMatch(new RegExp(`^Resolved TM-1 \\(answered event ${CARD_1}, reaction [0-9a-f]{64}\\)\\n$`));
-      expect(fake.lastRequest("POST", `/api/tasks/team/${ROOT_1}/resolve`)?.body).toEqual({ event: CARD_1 });
+      expect(textRes.stdout).toMatch(
+        new RegExp(`^Resolved TM-1 \\(answered event ${agentAnswerId}, reaction [0-9a-f]{64}\\)\\n$`),
+      );
+      expect(fake.lastRequest("POST", `/api/tasks/team/${ROOT_1}/resolve`)?.body).toEqual({ event: agentAnswerId });
 
-      // Non-agent responder (pubkey !== requester, id !== root) takes priority over requester self-reply
-      const tm2 = fake.state.tasks.get(`team:${ROOT_2}`)!;
-      const requesterReplyId = "88".repeat(32);
-      const peerReplyId = "89".repeat(32);
-      tm2.events.push({
-        id: peerReplyId,
-        pubkey: TEST_PUBKEY, // not tm2.summary.requester (TEST_OTHER_PUBKEY) and not in agents
-        created_at: Math.floor(Date.now() / 1000) - 5,
-        kind: 9,
-        tags: [["h", "ch-general"], ["e", ROOT_2, "", "reply"]],
-        content: "Peer answer",
-        sig: "0".repeat(128),
-      });
-      tm2.events.push({
-        id: requesterReplyId,
-        pubkey: TEST_OTHER_PUBKEY, // same as tm2.summary.requester
-        created_at: Math.floor(Date.now() / 1000),
-        kind: 9,
-        tags: [["h", "ch-general"], ["e", ROOT_2, "", "reply"]],
-        content: "Self follow-up",
-        sig: "0".repeat(128),
-      });
-      const peerDry = await run(["resolve", "TM-2", "--dry-run", "--json"], sandbox);
-      expect(peerDry.code).toBe(EXIT_OK);
-      expect(JSON.parse(peerDry.stdout)).toMatchObject({ event: peerReplyId });
-
-      // Fallback tier 2: requester follow-up (id !== root) when no agent/non-requester reply exists
-      tm2.events = tm2.events.filter((ev) => ev.id !== peerReplyId);
-      const tier2Dry = await run(["resolve", "TM-2", "--dry-run", "--json"], sandbox);
+      // Priority 2: when only machine agent non-card message + card exist, selects machine agent non-card (NOT card!)
+      tm1.events = tm1.events.filter((ev) => ev.id !== agentAnswerId);
+      const tier2Dry = await run(["resolve", "TM-1", "--dry-run", "--json"], sandbox);
       expect(tier2Dry.code).toBe(EXIT_OK);
-      expect(JSON.parse(tier2Dry.stdout)).toMatchObject({ event: requesterReplyId });
+      expect(JSON.parse(tier2Dry.stdout)).toMatchObject({ event: machineNoteId });
 
-      // Fallback tier 3: only root event exists
-      tm2.events = tm2.events.slice(0, 1);
-      const tier3Res = await run(["resolve", "TM-2", "--json"], sandbox);
-      expect(tier3Res.code).toBe(EXIT_OK);
-      expect(JSON.parse(tier3Res.stdout)).toMatchObject({ ok: true, key: "TM-2", event: ROOT_2 });
+      // When only approval card + root + human comments exist -> NEVER auto-selects card, human comment, or root!
+      const tm2 = fake.state.tasks.get(`team:${ROOT_2}`)!;
+      const peerReplyId = "89".repeat(32);
+      const mergeCardId = "8a".repeat(32);
+      tm2.events.push(
+        {
+          id: peerReplyId,
+          pubkey: TEST_PUBKEY, // human colleague
+          created_at: now - 5,
+          kind: 9,
+          tags: [["h", "ch-general"], ["e", ROOT_2, "", "reply"]],
+          content: "Human colleague comment",
+          sig: "0".repeat(128),
+        },
+        {
+          id: mergeCardId,
+          pubkey: TEST_MACHINE_PUBKEY,
+          created_at: now - 2,
+          kind: 9,
+          tags: [["h", "ch-general"], ["merge-review", "1"]],
+          content: "Merge review card",
+          sig: "0".repeat(128),
+        },
+      );
+      const noAgentAnswer = await run(["resolve", "TM-2"], sandbox);
+      expect(noAgentAnswer.code).toBe(EXIT_CONFLICT);
+      expect(noAgentAnswer.stderr).toContain("No agent answer found to resolve; pass --event <EVENT_ID> to override.");
 
-      // Explicit --event succeeds when present in detail.events, fails EXIT_VALIDATION when missing or invalid
-      const explicitRes = await run(["resolve", "TM-1", "--event", ROOT_1.toUpperCase(), "--json"], sandbox);
+      // Explicit --event succeeds for kind-9 event, fails EXIT_VALIDATION for kind-7 reaction, missing, or invalid hex
+      const explicitRes = await run(["resolve", "TM-2", "--event", peerReplyId.toUpperCase(), "--json"], sandbox);
       expect(explicitRes.code).toBe(EXIT_OK);
-      expect(JSON.parse(explicitRes.stdout)).toMatchObject({ ok: true, event: ROOT_1 });
+      expect(JSON.parse(explicitRes.stdout)).toMatchObject({ ok: true, event: peerReplyId });
+
+      const explicitReaction = await run(["resolve", "TM-1", "--event", reactionEv.id], sandbox);
+      expect(explicitReaction.code).toBe(EXIT_VALIDATION);
+      expect(explicitReaction.stderr).toContain("kind 7");
 
       expect((await run(["resolve", "TM-1", "--event", "not-hex"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["resolve", "TM-1", "--event", "99".repeat(32)], sandbox)).code).toBe(EXIT_VALIDATION);
 
-      // No kind-9 events at all -> EXIT_CONFLICT
+      // No events at all -> EXIT_CONFLICT
       tm2.events = [];
       expect((await run(["resolve", "TM-2"], sandbox)).code).toBe(EXIT_CONFLICT);
     });

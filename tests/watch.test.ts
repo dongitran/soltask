@@ -72,7 +72,13 @@ describe("watch command (realtime SSE streaming)", () => {
     expect(fake.requests.filter((r) => r.path === "/api/stream")).toHaveLength(0);
     const stopLines = parseJsonLines(canceledStop.stdout);
     expect(stopLines[0]).toMatchObject({ event: "task", key: "TM-2", col: "canceled" });
-    expect(stopLines[1]).toMatchObject({ ok: false, event: "stopped", error: "task_canceled" });
+    expect(stopLines[1]).toMatchObject({
+      ok: false,
+      event: "stopped",
+      error: "task_canceled",
+      exit_code: EXIT_WATCH_STOPPED,
+      message: expect.stringContaining("canceled"),
+    });
 
     // Explicitly waiting --until canceled succeeds immediately
     const waitCanceled = await run(["watch", "TM-2", "--until", "canceled"], sandbox);
@@ -87,6 +93,9 @@ describe("watch command (realtime SSE streaming)", () => {
 
     const watchPromise = run(["watch", "TM-2", "--until", "done,approve", "--jsonl"], sandbox);
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    // Wait until onOpen reconciliation GET completes before mutating task2 for the review event
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    const getsBeforeReview = fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length;
 
     // Unrelated task & typing should be ignored
     fake.pushEvent("task", { community: "team", root: root1, version: 4 });
@@ -103,7 +112,7 @@ describe("watch command (realtime SSE streaming)", () => {
     fake.pushEvent("task", { community: "team", root: root2, version: 5 });
 
     // Wait briefly so intermediate detail fetch completes before final mutation
-    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= getsBeforeReview + 1);
 
     if (task2 !== undefined) {
       task2.summary.col = "done";
@@ -136,6 +145,7 @@ describe("watch command (realtime SSE streaming)", () => {
 
     const watchPromise = run(["watch", "TM-2", "--until", "done"], sandbox);
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
 
     const task2 = fake.state.tasks.get(`team:${root2}`);
     if (task2 !== undefined) {
@@ -178,7 +188,13 @@ describe("watch command (realtime SSE streaming)", () => {
     const timeoutJson = await run(["watch", "TM-2", "--until", "done", "--timeout", "0.06", "--json"], sandbox);
     expect(timeoutJson.code).toBe(EXIT_WATCH_STOPPED);
     const timeoutLines = parseJsonLines(timeoutJson.stdout);
-    expect(timeoutLines.at(-1)).toMatchObject({ ok: false, event: "timeout", error: "watch_timeout" });
+    expect(timeoutLines.at(-1)).toMatchObject({
+      ok: false,
+      event: "timeout",
+      error: "watch_timeout",
+      exit_code: EXIT_WATCH_STOPPED,
+      message: expect.stringContaining("timed out"),
+    });
 
     const timeoutText = await run(["watch", "TM-2", "--until", "done", "--timeout", "0.06"], sandbox);
     expect(timeoutText.code).toBe(EXIT_WATCH_STOPPED);
@@ -280,6 +296,8 @@ describe("watch command (realtime SSE streaming)", () => {
       ok: false,
       event: "stopped",
       error: "interrupted",
+      exit_code: EXIT_WATCH_STOPPED,
+      message: expect.stringContaining("SIGTERM"),
       signal: "SIGTERM",
     });
     expect(process.listeners("SIGINT")).toEqual(sigintBefore);
@@ -298,6 +316,7 @@ describe("watch command (realtime SSE streaming)", () => {
     expect((await run(["watch", "--timeout", "0"], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["watch", "--timeout", "-2"], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["watch", "--timeout", "abc"], sandbox)).code).toBe(EXIT_VALIDATION);
+    expect((await run(["watch", "--timeout", "2147484"], sandbox)).code).toBe(EXIT_VALIDATION);
 
     fake.state.communityStatusQueue = [
       { team: "connecting", ops: "live" },
@@ -317,6 +336,7 @@ describe("watch command (realtime SSE streaming)", () => {
     // Text mode typing + --col filtering where final --until match is still emitted
     const textWatch = run(["watch", "TM-2", "--include-typing", "--col", "needs", "--until", "col:canceled"], sandbox);
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
 
     // Typing for wrong root is ignored; typing for target root is printed in text mode
     fake.pushEvent("typing", { community: "team", channel: "ch-general", root: "11".repeat(32), pubkey: TEST_AGENT_LEAD_PUBKEY });
@@ -354,5 +374,104 @@ describe("watch command (realtime SSE streaming)", () => {
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
     fake.closeStreams();
     expect((await defaultSleepPromise).code).toBe(EXIT_OK);
+  });
+
+  it("eliminates TOCTOU connect/reconnect races via onOpen, checks community-wide --until on connect, skips 404 events, respects Retry-After up to 60s, bounds startup with --timeout, and sanitizes text output", async () => {
+    await signIn(fake, sandbox);
+    const root2 = "33".repeat(32);
+    const task2 = fake.state.tasks.get(`team:${root2}`)!;
+
+    // 1. TOCTOU initial connect race: task transitions to done right as /api/stream connects (no SSE task event sent!)
+    fake.state.onStreamConnect = () => {
+      task2.summary.col = "done";
+      task2.state.col = "done";
+      task2.summary.version = 20;
+    };
+    const connectRace = await run(["watch", "TM-2", "--until", "done", "--timeout", "1", "--jsonl"], sandbox);
+    expect(connectRace.code).toBe(EXIT_OK);
+    const raceFrames = parseJsonLines(connectRace.stdout);
+    expect(raceFrames.some((f) => f["event"] === "task" && f["key"] === "TM-2" && f["col"] === "done")).toBe(true);
+    fake.state.onStreamConnect = null;
+
+    // 2. Reconnect race: stream drops, task transitions while disconnected, reconnect onOpen reconciles and exits 0 without new SSE frame!
+    task2.summary.col = "working";
+    task2.state.col = "working";
+    task2.summary.version = 21;
+    fake.requests.length = 0;
+    const reconnectRacePromise = run(["watch", "TM-2", "--until", "done", "--timeout", "2", "--jsonl"], sandbox, {
+      sleepFn: async () => undefined,
+    });
+    await waitFor(() => fake.requests.filter((r) => r.path === "/api/stream").length === 1);
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    // Drop stream, mutate while disconnected (NO pushEvent!)
+    task2.summary.col = "done";
+    task2.state.col = "done";
+    task2.summary.version = 22;
+    fake.closeStreams();
+    const reconnectRaceRes = await reconnectRacePromise;
+    expect(reconnectRaceRes.code).toBe(EXIT_OK);
+    expect(parseJsonLines(reconnectRaceRes.stdout).some((f) => f["event"] === "task" && f["col"] === "done")).toBe(true);
+
+    // 3. Community-wide --until (target === null): TM-1 is already col=needs -> onOpen scan exits 0 immediately without any SSE frame!
+    const commUntil = await run(["watch", "-c", "team", "--until", "needs", "--timeout", "1", "--jsonl"], sandbox);
+    expect(commUntil.code).toBe(EXIT_OK);
+    expect(parseJsonLines(commUntil.stdout).some((f) => f["event"] === "task" && f["key"] === "TM-1")).toBe(true);
+
+    // 4. Community-wide watch skips 404 task events cleanly instead of crashing
+    fake.requests.length = 0;
+    const skip404Promise = run(["watch", "-c", "team", "--timeout", "0.18", "--jsonl"], sandbox);
+    await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    fake.pushEvent("task", { community: "team", root: "ff".repeat(32), version: 99 }); // 404 -> skipped
+    fake.pushEvent("task", { community: "team", root: "11".repeat(32), version: 5 }); // valid -> emitted
+    const skip404Res = await skip404Promise;
+    expect(skip404Res.code).toBe(EXIT_OK);
+    expect(parseJsonLines(skip404Res.stdout).some((f) => f["event"] === "task" && f["key"] === "TM-1")).toBe(true);
+
+    // 5. Retry-After > 2s (e.g. 15s) respected up to 60,000 ms (not capped at 2,000 ms!)
+    fake.requests.length = 0;
+    const retryAfterDelays: number[] = [];
+    fake.state.scripted.set("GET /api/stream", [
+      { status: 429, headers: { "retry-after": "15" }, body: { error: "slow_down" } },
+      { status: 429, headers: { "retry-after": "120" }, body: { error: "slow_down" } },
+    ]);
+    const bigRetryPromise = run(["watch", "--timeout", "0.15", "--jsonl"], sandbox, {
+      sleepFn: async (ms) => {
+        retryAfterDelays.push(ms);
+      },
+    });
+    expect((await bigRetryPromise).code).toBe(EXIT_OK);
+    expect(retryAfterDelays).toContain(15_000);
+    expect(retryAfterDelays).toContain(60_000);
+
+    // 6. --timeout bounds startup (--wait-live stuck connecting exits cleanly at timeout!)
+    const team = fake.state.communities.find((c) => c.id === "team")!;
+    team.status = "connecting";
+    const startupTimeout = await run(["watch", "-c", "team", "--wait-live", "--until", "done", "--timeout", "0.05", "--jsonl"], sandbox, {
+      sleepFn: async (ms, sig) =>
+        new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, ms);
+          sig?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(sig.reason ?? new Error("aborted"));
+          });
+        }),
+    });
+    expect(startupTimeout.code).toBe(EXIT_WATCH_STOPPED);
+    expect(parseJsonLines(startupTimeout.stdout).at(-1)).toMatchObject({
+      ok: false,
+      event: "timeout",
+      error: "watch_timeout",
+      exit_code: EXIT_WATCH_STOPPED,
+    });
+    team.status = "live";
+
+    // 7. Sanitizes task.col and task.reason.type in text output + warns on --col backlog
+    const tm1 = fake.state.tasks.get(`team:${"11".repeat(32)}`)!;
+    (tm1.summary as { col: string }).col = "needs\x1b[31m";
+    (tm1.summary.reason as { type: string }).type = "approve\x1b[31m";
+    const dirtyWatch = await run(["watch", "TM-1", "--col", "backlog", "--until", "for-me"], sandbox);
+    expect(dirtyWatch.code).toBe(EXIT_OK);
+    expect(dirtyWatch.stdout).not.toContain("\x1b");
+    expect(dirtyWatch.stderr).toContain("draft list");
   });
 });

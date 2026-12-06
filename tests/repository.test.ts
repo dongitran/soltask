@@ -159,6 +159,9 @@ describe("documentation", () => {
       }
     }
 
+    const configCmd = registry.find((command) => command.name === "config");
+    expect(configCmd?.subcommands?.map((sub) => sub.name)).toEqual(["show", "set", "unset"]);
+
     const draftCmd = registry.find((command) => command.name === "draft");
     expect(draftCmd?.subcommands?.map((sub) => sub.name)).toEqual([
       "list",

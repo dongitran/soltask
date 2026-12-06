@@ -310,11 +310,25 @@ describe("end-to-end cross-command workflows", () => {
     const replyRes = await run(["reply", taskKey, "--text", "Verification evidence attached.", "--json"], sandbox);
     expect(replyRes.code).toBe(EXIT_OK);
     const replyDoc = parseJson(replyRes.stdout);
-    const replyEventId = String(replyDoc["id"]);
     expect(replyDoc).toMatchObject({
       ok: true,
       key: taskKey,
       text: "Verification evidence attached.",
+    });
+
+    // Simulate the assigned agent replying with an answer so `resolve` auto-selects it (never a human comment)
+    const createdRoot = String(sent["root"]);
+    const agentAnswerId = "9a".repeat(32);
+    const createdStored = fake.state.tasks.get(`team:${createdRoot}`);
+    expect(createdStored).toBeDefined();
+    createdStored?.events.push({
+      id: agentAnswerId,
+      pubkey: TEST_AGENT_BRAINSTORM_PUBKEY,
+      created_at: Math.floor(Date.now() / 1000),
+      kind: 9,
+      tags: [["h", "ch-brainstorm"], ["e", createdRoot, "", "reply"]],
+      content: "Brainstorm brief completed and verified.",
+      sig: "0".repeat(128),
     });
 
     // 10. resolve <KEY> --json
@@ -323,7 +337,7 @@ describe("end-to-end cross-command workflows", () => {
     expect(parseJson(resolveRes.stdout)).toMatchObject({
       ok: true,
       key: taskKey,
-      event: replyEventId,
+      event: agentAnswerId,
     });
 
     // 11. overview --json confirms backlog decremented and done incremented
@@ -398,14 +412,14 @@ describe("end-to-end cross-command workflows", () => {
       reason: expect.objectContaining({ type: "approve", cardId: firstCardId }),
     });
 
-    // 3. inbox --for-me --json
+    // 3. inbox --for-me --json (multi-community prefixes -c team)
     const inboxRes = await run(["inbox", "--for-me", "--json"], sandbox);
     expect(inboxRes.code).toBe(EXIT_OK);
     const inboxDoc = parseJson(inboxRes.stdout);
     const forMeItems = inboxDoc["for_me"] as Array<{ key: string; next_command: string }>;
     expect(forMeItems).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ key, next_command: `soltask approve ${key}` }),
+        expect.objectContaining({ key, next_command: `soltask -c team approve ${key}` }),
       ]),
     );
 

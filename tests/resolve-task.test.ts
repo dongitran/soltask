@@ -166,9 +166,27 @@ describe("shared task resolver (<community>:<ref>, 64-hex fast path, archived ta
     }
     const root1 = "11".repeat(32);
 
+    const abortError = (signal: AbortSignal): Error =>
+      signal.reason instanceof Error ? signal.reason : new Error("aborted");
+
     const makeCtx = (json: boolean) => {
       const client = new ApiClient(fake.url, { mode: "bearer", source: "env", token: TEST_BEARER_TOKEN }, {
-        sleepFn: async (ms) => new Promise((r) => setTimeout(r, ms)),
+        sleepFn: async (ms, signal) => {
+          if (signal?.aborted === true) {
+            throw abortError(signal);
+          }
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(signal !== undefined ? abortError(signal) : new Error("aborted"));
+            };
+            const timer = setTimeout(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, ms + 5);
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        },
       });
       return {
         global: { server: fake.url, config: undefined, community: "team", json, dryRun: false, waitLive: true },
@@ -195,7 +213,7 @@ describe("shared task resolver (<community>:<ref>, 64-hex fast path, archived ta
     const textErr: string[] = [];
     const textResolved = await withOutputSinks(
       { stdout: { write: () => true }, stderr: { write: (s) => { textErr.push(s); return true; } } },
-      () => resolveTaskTarget(makeCtx(false), root1, { waitLiveTimeoutMs: 10 }),
+      () => resolveTaskTarget(makeCtx(false), root1, { waitLiveTimeoutMs: 150 }),
     );
     expect(textResolved.task.key).toBe("TM-1");
     expect(textErr.join("")).toContain("timed out waiting for communities");
@@ -204,7 +222,7 @@ describe("shared task resolver (<community>:<ref>, 64-hex fast path, archived ta
     const jsonErr: string[] = [];
     const jsonResolved = await withOutputSinks(
       { stdout: { write: () => true }, stderr: { write: (s) => { jsonErr.push(s); return true; } } },
-      () => resolveTaskTarget(makeCtx(true), root1, { waitLiveTimeoutMs: 10 }),
+      () => resolveTaskTarget(makeCtx(true), root1, { waitLiveTimeoutMs: 150 }),
     );
     expect(jsonResolved.task.key).toBe("TM-1");
     expect(jsonErr.join("")).toBe("");

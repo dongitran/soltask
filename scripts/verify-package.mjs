@@ -3,7 +3,7 @@
  * Release check for the npm package: builds it, packs it, and proves the tarball is what it should be before
  * anyone installs it.
  *
- *  - only package.json, README.md, LICENSE and compiled dist/ files are in the tarball;
+ *  - only package.json, README.md, LICENSE, skills/soltask/SKILL.md and compiled dist/ files are in the tarball;
  *  - the packed package.json has no runtime dependencies and no install-time scripts;
  *  - the tarball and its unpacked size stay under budget;
  *  - installing the tarball into an empty project (scripts disabled) pulls in nothing but the package itself,
@@ -25,8 +25,12 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const ALLOWED_PATHS = [/^(?:LICENSE|README\.md|package\.json)$/, /^dist\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?:\.d\.ts|\.js)$/];
-export const REQUIRED_PATHS = ["LICENSE", "README.md", "package.json", "dist/index.js"];
+export const ALLOWED_PATHS = [
+  /^(?:LICENSE|README\.md|package\.json)$/,
+  /^dist\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?:\.d\.ts|\.js)$/,
+  /^skills\/soltask\/SKILL\.md$/,
+];
+export const REQUIRED_PATHS = ["LICENSE", "README.md", "package.json", "dist/index.js", "skills/soltask/SKILL.md"];
 export const LIMITS = { packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 };
 
 const SMOKE_TIMEOUT_MS = 30_000;

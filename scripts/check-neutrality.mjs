@@ -466,9 +466,23 @@ function git(root, args, options = {}) {
   });
 }
 
+/** Quotes an argument for `cmd.exe` when `shell: true` is required, escaping `%` outside quotes to block env expansion. */
+export function quoteWindowsArg(arg) {
+  if (!/[\s&()^|<>%]/.test(arg)) {
+    return arg;
+  }
+  if (!/[\s&()^|<>]/.test(arg)) {
+    return arg.replace(/%/g, "^%");
+  }
+  return arg
+    .split("%")
+    .map((part) => (part === "" ? "" : `"${part}"`))
+    .join("^%");
+}
+
 /** `npm` runs through its `.cmd` shim on Windows, which needs a shell; every argument here is ours, not a person's. */
 function npm(args, options = {}) {
-  const quoted = isWindows ? args.map((arg) => (/[\s&()^|<>]/.test(arg) ? `"${arg}"` : arg)) : args;
+  const quoted = isWindows ? args.map(quoteWindowsArg) : args;
   const env = sanitizeNpmEnv(args, { ...process.env, ...(options.env ?? {}) });
   return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options, env });
 }
@@ -781,10 +795,11 @@ function describeFinding(item, patterns, show) {
 
 const BOOLEAN_FLAGS = ["--structural-only", "--staged", "--history", "--tarball", "--show"];
 
-/** `{ flags, messageFile }` from the command line, or `{ unknown }` with the first argument that is not understood. */
+/** `{ flags, messageFile, tarballFile }` from the command line, or `{ unknown }` with the first argument that is not understood. */
 function parseArguments(argv) {
   const flags = new Set();
   let messageFile = null;
+  let tarballFile = null;
   for (let at = 0; at < argv.length; at += 1) {
     const arg = argv[at];
     if (BOOLEAN_FLAGS.includes(arg)) {
@@ -793,11 +808,15 @@ function parseArguments(argv) {
       messageFile = argv[(at += 1)];
     } else if (arg.startsWith("--message-file=") && arg.length > "--message-file=".length) {
       messageFile = arg.slice("--message-file=".length);
+    } else if (arg === "--tarball-file" && at + 1 < argv.length) {
+      tarballFile = argv[(at += 1)];
+    } else if (arg.startsWith("--tarball-file=") && arg.length > "--tarball-file=".length) {
+      tarballFile = arg.slice("--tarball-file=".length);
     } else {
       return { unknown: arg };
     }
   }
-  return { flags, messageFile };
+  return { flags, messageFile, tarballFile };
 }
 
 /** The committer's and author's name and address as git would record them now, or nothing where git cannot say. */
@@ -839,9 +858,13 @@ export function main(argv = process.argv.slice(2), env = process.env, cwd = proc
     console.error(`check-neutrality: unknown argument ${parsed.unknown}`);
     return 2;
   }
-  const { flags, messageFile } = parsed;
+  const { flags, messageFile, tarballFile } = parsed;
   if (flags.has("--history") && flags.has("--staged")) {
     console.error("check-neutrality: --history reads what is committed, so it cannot be combined with --staged");
+    return 2;
+  }
+  if (flags.has("--tarball") && tarballFile !== null) {
+    console.error("check-neutrality: use either --tarball or --tarball-file, not both");
     return 2;
   }
   const structuralOnly = flags.has("--structural-only");
@@ -926,13 +949,33 @@ export function main(argv = process.argv.slice(2), env = process.env, cwd = proc
       }
     }
 
-    if (patterns.length > 0) {
+    if (patterns.length > 0 && tarballFile === null) {
       for (const packed of npmPackList(root, env)) {
         findings.push(...scanDenylist(packed, patterns, `npm package file ${packed}`).map((item) => ({ ...item, rule: "denylist-name", line: 0 })));
       }
     }
 
-    if (scratch !== null) {
+    if (tarballFile !== null) {
+      let bytes;
+      try {
+        bytes = readFileSync(resolve(cwd, tarballFile));
+      } catch (err) {
+        console.error(`check-neutrality: cannot read tarball ${tarballFile}: ${err instanceof Error ? err.message : String(err)}`);
+        return 2;
+      }
+      let inside;
+      try {
+        inside = tarballFiles(bytes);
+      } catch (err) {
+        console.error(`check-neutrality: invalid tarball ${tarballFile}: ${err instanceof Error ? err.message : String(err)}`);
+        return 2;
+      }
+      scanned += inside.length;
+      findings.push(...scanFileSet(inside, { patterns, structural: true }));
+      for (const file of inside.filter((entry) => entry.unsafe)) {
+        findings.push(finding("tarball-path", file.shownAs, 0, "path outside package/"));
+      }
+    } else if (scratch !== null) {
       if (!existsSync(join(root, "dist", "index.js"))) {
         console.error("check-neutrality: --tarball needs a built dist/ (run npm run build first)");
         return 2;

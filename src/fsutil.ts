@@ -5,20 +5,18 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readSync,
-  realpathSync,
   renameSync,
   unlinkSync,
   writeSync,
   type Stats,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { CliError, EXIT_CONFLICT, EXIT_VALIDATION } from "./errors.js";
-import { errorCode, errorMessage, oneLine } from "./util.js";
+import { basename, dirname, join } from "node:path";
+import { CliError, EXIT_VALIDATION } from "./errors.js";
+import { errorCode, errorMessage } from "./util.js";
 
 // Some POSIX open(2) flags are undefined at runtime on Windows even when typed as numbers.
 const fsConstants: Partial<typeof constants> = constants;
@@ -37,107 +35,15 @@ export function tryLstat(path: string): Stats | undefined {
   }
 }
 
-export const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ \t]*(?:\.|$))/i;
 const WINDOWS_DEVICE_PREFIX = /^[\\/]{2}[.?][\\/]/;
 const WINDOWS_READ_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[ \t]*(?:[.:]|$))/i;
 
-/** An explicit absolute destination is allowed. A relative destination stays inside its base directory. */
-export function resolveOutputPath(base: string, name: string): string {
-  if (name === "" || name.includes("\0") || name.endsWith("/") || name.endsWith("\\")) {
-    throw new CliError(`Invalid output file path: ${JSON.stringify(name)}`, { exitCode: EXIT_VALIDATION });
-  }
-  const target = resolve(base, name);
-  if (!isAbsolute(name)) {
-    const fromBase = relative(base, target);
-    if (fromBase === "" || fromBase === ".." || fromBase.startsWith(`..${sep}`) || isAbsolute(fromBase)) {
-      throw new CliError(`Output path must stay within ${base}: ${JSON.stringify(name)}`, { exitCode: EXIT_VALIDATION });
-    }
-  }
-  return target;
-}
-
-function isInside(base: string, target: string): boolean {
-  const fromBase = relative(base, target);
-  return fromBase !== "" && fromBase !== ".." && !fromBase.startsWith(`..${sep}`) && !isAbsolute(fromBase);
-}
-
-/** The deepest existing ancestor of `path` (the path itself when it exists), or undefined when nothing on the way exists. */
-function nearestExisting(path: string): string | undefined {
-  let current = path;
-  for (;;) {
-    if (tryLstat(current) !== undefined) {
-      return current;
-    }
-    const parent = dirname(current);
-    if (parent === current) {
-      return undefined;
-    }
-    current = parent;
-  }
-}
-
-/**
- * Checks the destination before a write and reports the existing regular file there, if any.
- *
- * `baseDir` is the directory the person is working in (default: the target's own directory). It and everything above
- * it is trusted as the system resolved it. Every component below it, down to the target itself, must be a plain name
- * (no `..`, reserved device name, trailing dot or space, or characters Windows refuses) and must not be a symlink.
- */
-export function checkOutputPath(path: string, baseDir?: string): Stats | undefined {
-  const unsafe = (): CliError => new CliError(`Unsafe output path: ${JSON.stringify(path)}`, { exitCode: EXIT_VALIDATION });
-  if (path.split(/[\\/]/).includes("..")) {
-    throw unsafe();
-  }
-  const target = resolve(path);
-  let base = baseDir === undefined ? dirname(target) : resolve(baseDir);
-  if (!isInside(base, target)) {
-    base = dirname(target);
-  }
-  try {
-    const anchor = nearestExisting(base);
-    if (anchor === undefined) {
-      throw new CliError(`Could not inspect output path ${path}: no existing parent directory`);
-    }
-    const trusted = realpathSync(anchor);
-    if (!tryLstat(trusted)?.isDirectory()) {
-      throw new CliError(`Output parent is not a directory: ${anchor}`, { exitCode: EXIT_VALIDATION });
-    }
-    const components = relative(anchor, target).split(sep);
-    let current = trusted;
-    for (const [index, name] of components.entries()) {
-      if (name === "" || WINDOWS_DEVICE_NAME.test(name) || /[<>:"|?*\\]/.test(name) || /[. ]$/.test(name) || oneLine(name) !== name) {
-        throw unsafe();
-      }
-      current = join(current, name);
-      const stat = tryLstat(current);
-      if (stat?.isSymbolicLink()) {
-        throw new CliError(`Refusing to write through a symbolic link: ${join(anchor, ...components.slice(0, index + 1))}`, {
-          exitCode: EXIT_VALIDATION,
-        });
-      }
-      if (index === components.length - 1) {
-        if (stat === undefined || stat.isFile()) {
-          return stat;
-        }
-        throw new CliError(`Output path is not a regular file: ${target}`, { exitCode: EXIT_VALIDATION });
-      }
-      if (stat !== undefined && !stat.isDirectory()) {
-        throw new CliError(`Output parent is not a directory: ${join(anchor, ...components.slice(0, index + 1))}`, {
-          exitCode: EXIT_VALIDATION,
-        });
-      }
-    }
-  } catch (err) {
-    if (err instanceof CliError) {
-      throw err;
-    }
-    throw new CliError(`Could not inspect output path ${path}: ${errorMessage(err)}`);
-  }
-  return undefined;
-}
-
-/** Reads at most `maxBytes` of UTF-8 text, accepting a byte order mark and normalizing line endings. */
-export function readUtf8File(path: string, maxBytes: number, platform: NodeJS.Platform = process.platform): string {
+/** Reads at most `maxBytes` of UTF-8 text along with the open file descriptor's mode (zero TOCTOU race). */
+export function readUtf8FileWithStat(
+  path: string,
+  maxBytes: number,
+  platform: NodeJS.Platform = process.platform,
+): { text: string; mode: number } {
   if (
     platform === "win32" &&
     (WINDOWS_DEVICE_PREFIX.test(path) || path.split(/[\\/]/).some((part) => WINDOWS_READ_DEVICE_NAME.test(part)))
@@ -146,6 +52,7 @@ export function readUtf8File(path: string, maxBytes: number, platform: NodeJS.Pl
   }
   const tooLarge = (): CliError => new CliError(`${path} exceeds the ${maxBytes}-byte limit.`, { exitCode: EXIT_VALIDATION });
   let content: Buffer;
+  let mode: number;
   try {
     const fd = openSync(path, constants.O_RDONLY | O_NONBLOCK_SAFE);
     try {
@@ -156,6 +63,7 @@ export function readUtf8File(path: string, maxBytes: number, platform: NodeJS.Pl
       if (stat.size > maxBytes) {
         throw tooLarge();
       }
+      mode = stat.mode & 0o777;
       const buffer = Buffer.allocUnsafe(maxBytes + 1);
       let offset = 0;
       while (offset < buffer.length) {
@@ -179,10 +87,16 @@ export function readUtf8File(path: string, maxBytes: number, platform: NodeJS.Pl
     throw new CliError(`Could not read ${path}: ${errorMessage(err)}`);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(content).replace(/\r\n?/g, "\n");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(content).replace(/\r\n?/g, "\n");
+    return { text, mode };
   } catch {
     throw new CliError(`${path} is not valid UTF-8.`, { exitCode: EXIT_VALIDATION });
   }
+}
+
+/** Reads at most `maxBytes` of UTF-8 text, accepting a byte order mark and normalizing line endings. */
+export function readUtf8File(path: string, maxBytes: number, platform: NodeJS.Platform = process.platform): string {
+  return readUtf8FileWithStat(path, maxBytes, platform).text;
 }
 
 export interface AtomicWriteOptions {
@@ -192,14 +106,9 @@ export interface AtomicWriteOptions {
   dirMode?: number;
   /** Refuse when `path` already is a symbolic link. */
   refuseSymlink?: boolean;
-  /** Install the finished file only when the destination is still absent. */
-  exclusive?: boolean;
   /** What the file is called in error messages, e.g. "config file". */
   label: string;
 }
-
-/** Error codes that mean "this filesystem cannot make hard links" (FAT, exFAT, some network and FUSE mounts). */
-const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK"]);
 
 function writeAll(fd: number, bytes: Buffer, fileMode: number): void {
   let offset = 0;
@@ -210,28 +119,6 @@ function writeAll(fd: number, bytes: Buffer, fileMode: number): void {
     fchmodSync(fd, fileMode);
   }
   fsyncSync(fd);
-}
-
-/**
- * Creates `path` only if nothing is there: it is installed with a hard link when the filesystem has them, else by
- * creating it directly with `wx` (which also refuses a planted symbolic link). Either way an existing file is never replaced.
- */
-function installExclusive(tmp: string, path: string, bytes: Buffer, fileMode: number): void {
-  try {
-    linkSync(tmp, path);
-    return;
-  } catch (err) {
-    const code = errorCode(err);
-    if (code === undefined || !NO_HARD_LINKS.has(code)) {
-      throw err;
-    }
-  }
-  const fd = openSync(path, "wx", fileMode);
-  try {
-    writeAll(fd, bytes, fileMode);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 /**
@@ -254,18 +141,11 @@ export function writeFileAtomic(path: string, content: string, options: AtomicWr
     } finally {
       closeSync(fd);
     }
-    if (options.exclusive === true) {
-      installExclusive(tmp, path, bytes, options.fileMode);
-    } else {
-      renameSync(tmp, path);
-      tmp = undefined;
-    }
+    renameSync(tmp, path);
+    tmp = undefined;
   } catch (err) {
     if (err instanceof CliError) {
       throw err;
-    }
-    if (options.exclusive === true && errorCode(err) === "EEXIST") {
-      throw new CliError(`File ${path} already exists; pass --force to overwrite.`, { exitCode: EXIT_CONFLICT });
     }
     throw new CliError(`Could not save ${options.label} ${path}: ${errorMessage(err)}`);
   } finally {

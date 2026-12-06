@@ -7,9 +7,11 @@ import {
   ALLOWED_PATHS,
   LIMITS,
   REQUIRED_PATHS,
+  findEntrypointProblems,
   findManifestProblems,
   findPackProblems,
   parseArguments,
+  quoteWindowsArg,
   resolveSmokeCommand,
   sanitizeNpmEnv,
 } from "../scripts/verify-package.mjs";
@@ -204,6 +206,29 @@ describe("sanitizeNpmEnv", () => {
   });
 });
 
+describe("findEntrypointProblems", () => {
+  it("requires an LF #!/usr/bin/env node shebang and rejects CRLF or missing shebangs", () => {
+    expect(findEntrypointProblems("#!/usr/bin/env node\nimport './cli.js';\n")).toEqual([]);
+    expect(findEntrypointProblems(Buffer.from("#!/usr/bin/env node\nconsole.log('ok');\n", "utf8"))).toEqual([]);
+    expect(findEntrypointProblems("#!/usr/bin/env node\r\nimport './cli.js';\r\n")).toEqual([
+      expect.stringContaining("CRLF"),
+    ]);
+    expect(findEntrypointProblems("import './cli.js';\n")).toEqual([expect.stringContaining("shebang")]);
+    expect(findEntrypointProblems("#!/usr/bin/env node")).toEqual([expect.stringContaining("shebang")]);
+  });
+});
+
+describe("quoteWindowsArg", () => {
+  it("escapes % to prevent cmd.exe environment variable expansion alongside spaces and shell metacharacters", () => {
+    expect(quoteWindowsArg("plain-arg")).toBe("plain-arg");
+    expect(quoteWindowsArg("C:\\my proj\\soltask.cmd")).toBe('"C:\\my proj\\soltask.cmd"');
+    expect(quoteWindowsArg("C:\\Users\\%USERNAME%\\soltask.cmd")).toBe("C:\\Users\\^%USERNAME^%\\soltask.cmd");
+    expect(quoteWindowsArg("C:\\my %PATH% dir\\soltask.cmd")).toBe('"C:\\my "^%"PATH"^%" dir\\soltask.cmd"');
+    expect(quoteWindowsArg("%PATH% dir")).toBe('^%"PATH"^%" dir"');
+    expect(quoteWindowsArg("dir %PATH%")).toBe('"dir "^%"PATH"^%');
+  });
+});
+
 describe("resolveSmokeCommand", () => {
   it("runs process.execPath directly on dist/index.js on Windows without shell:true when available", () => {
     const winDirect = resolveSmokeCommand("C:\\tmp\\proj", ["--version"], {
@@ -217,7 +242,7 @@ describe("resolveSmokeCommand", () => {
     expect(winDirect.args[0]).toContain("index.js");
     expect(winDirect.args[1]).toBe("--version");
 
-    // Fallback when entry script is absent quotes .cmd path safely
+    // Fallback when entry script is absent quotes .cmd path safely and escapes %
     const winFallback = resolveSmokeCommand("C:\\my proj\\app", ["--help"], {
       isWin: true,
       execPath: "node.exe",
@@ -226,6 +251,15 @@ describe("resolveSmokeCommand", () => {
     expect(winFallback.shell).toBe(true);
     expect(winFallback.file.startsWith('"')).toBe(true);
     expect(winFallback.file.endsWith('"')).toBe(true);
+
+    const winPctFallback = resolveSmokeCommand("C:\\my %PATH%\\app", ["%TEMP%"], {
+      isWin: true,
+      execPath: "node.exe",
+      hasEntry: false,
+    });
+    expect(winPctFallback.shell).toBe(true);
+    expect(winPctFallback.file).toContain('^%"PATH"^%');
+    expect(winPctFallback.args).toEqual(["^%TEMP^%"]);
 
     // POSIX executes .bin/soltask directly without shell
     const posix = resolveSmokeCommand("/tmp/proj", ["--version"], {

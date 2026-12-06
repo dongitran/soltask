@@ -155,6 +155,12 @@ describe("resolveConfigPath, loadConfig, saveConfig, and permissions", () => {
     const tildeCustom = ["~", "custom.json"].join("/");
     const tildeEnv = ["~", "env.json"].join("/");
     expect(resolveConfigPath(tildeCustom, { env: {}, home: "/tmp/h", platform: "linux" })).toBe(join("/tmp/h", "custom.json"));
+    expect(resolveConfigPath("   ", { env: { [ENV_CONFIG]: tildeEnv }, home: "/tmp/h", platform: "linux" })).toBe(
+      join("/tmp/h", "env.json"),
+    );
+    expect(resolveConfigPath(`  ${tildeCustom}  `, { env: {}, home: "/tmp/h", platform: "linux" })).toBe(
+      join("/tmp/h", "custom.json"),
+    );
     expect(resolveConfigPath("~", { env: {}, home: "/tmp/h", platform: "linux" })).toBe("/tmp/h");
     expect(resolveConfigPath(undefined, { env: { [ENV_CONFIG]: tildeEnv }, home: "/tmp/h", platform: "linux" })).toBe(
       join("/tmp/h", "env.json"),
@@ -272,7 +278,41 @@ describe("resolveConfigPath, loadConfig, saveConfig, and permissions", () => {
       // Non-writable group/other dir (0o755) with 0o600 file stays ok
       chmodSync(looseDir, 0o755);
       expect(inspectConfigFile(cfgInLooseDir, "linux").ok).toBe(true);
+
+      // Symlinked ancestor directory (e.g. ~/.config -> dotfiles or Fedora /home -> /var/home) is ALLOWED when
+      // realpath target has safe permissions and matching UID, and FLAGGED when target permissions or UID fail!
+      const realAncestor = join(dir, "real-xdg");
+      const realSoltask = join(realAncestor, "soltask");
+      mkdirSync(realSoltask, { recursive: true, mode: 0o700 });
+      chmodSync(realSoltask, 0o700);
+      const cfgThroughAncestor = join(dir, "xdg-link", "soltask", "config.json");
+      symlinkSync(realAncestor, join(dir, "xdg-link"));
+      saveConfig(cfgThroughAncestor, { server: "https://board.example.com" });
+      expect(loadConfig(cfgThroughAncestor)).toEqual({ server: "https://board.example.com" });
+      expect(inspectConfigFile(cfgThroughAncestor, "linux").ok).toBe(true);
+
+      // World/group-writable resolved target directory is caught via realpathSync
+      chmodSync(realSoltask, 0o775);
+      const badTargetPerms = inspectConfigFile(cfgThroughAncestor, "linux");
+      expect(badTargetPerms.ok).toBe(false);
+      expect(badTargetPerms.problem).toBe("permissions");
+      chmodSync(realSoltask, 0o700);
+
+      // Mismatched owner UID on resolved target directory is caught via realpathSync
+      const uidMismatch = inspectConfigFile(cfgThroughAncestor, "linux", -1);
+      expect(uidMismatch.ok).toBe(false);
+      expect(uidMismatch.problem).toBe("unsafe");
+      expect(uidMismatch.detail).toContain("owned by");
     }
+
+    // saveConfig safely drops own "__proto__" keys without prototype mutation
+    const protoPath = join(dir, "proto", "config.json");
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"server":"https://board.example.com"}') as Record<string, unknown>;
+    saveConfig(protoPath, protoPayload);
+    const savedProtoRaw = readFileSync(protoPath, "utf8");
+    expect(savedProtoRaw).not.toContain("__proto__");
+    expect(savedProtoRaw).not.toContain("polluted");
+    expect(loadConfig(protoPath)).toEqual({ server: "https://board.example.com" });
   });
 
   it("clears session keys cleanly without dropping server or community defaults", () => {

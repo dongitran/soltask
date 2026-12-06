@@ -401,29 +401,24 @@ export function hackathonDrafters(message: string): string[] {
   return [...new Set(Array.from(matches, (match) => (match[1] === "BA" ? "ba-agent" : "tech-agent")))];
 }
 
-export type AgentStatusKind = "down" | "working" | "idle" | "away" | "key";
-
-export interface AgentStatus {
-  kind: AgentStatusKind;
-  label: string;
-}
-
-/** Summarizes an agent's live operational state from presence, active tasks, and agent kind. */
-export function agentStatus(agent: Pick<AgentView, "presence" | "tasks" | "kind">): AgentStatus {
-  if (agent.presence === "offline") {
-    return { kind: "down", label: "Down" };
-  }
-  if (agent.tasks.length > 0) {
-    return { kind: "working", label: "Working" };
-  }
-  if (agent.presence === "online") {
-    return { kind: "idle", label: "Idle" };
-  }
-  if (agent.presence === "away") {
-    return { kind: "away", label: "Away" };
-  }
-  return { kind: "key", label: agent.kind === "machine" ? "Machine" : "Key" };
-}
+export {
+  ACTIVITY_DECISIONS,
+  ACTIVITY_FAILURES,
+  CARD_TAGS,
+  FORMS,
+  agentStatus,
+  classifyActivityEvent,
+  classifyEvent,
+  nextCommandForTask,
+  stripMention,
+  threadRoot,
+  type ActivityClassification,
+  type AgentStatus,
+  type AgentStatusKind,
+  type CardKind,
+  type EventSignal,
+  type ProtocolContext,
+} from "./domain/protocol.js";
 
 /** Splits stored draft markdown into first-line title and trimmed body. */
 export function splitDraftBody(text = ""): { title: string; body: string } {
@@ -505,37 +500,6 @@ export function resolveTaskRef(ref: string, tasks: readonly TaskSummary[]): Task
   throw new CliError(`Task not found: ${trimmed}`, {
     exitCode: EXIT_RUNTIME,
     payload: { ok: false, error: "not_found", status: 404, message: `Task not found: ${trimmed}` },
-  });
-}
-
-/** Resolves a channel by UUID or slug (with or without leading `#`). */
-export function resolveChannel(selector: string, channels: readonly ChannelView[]): ChannelView {
-  const trimmed = selector.trim();
-  if (trimmed === "") {
-    throw new CliError("Channel selector cannot be empty.", { exitCode: EXIT_VALIDATION });
-  }
-  const byId = channels.find((channel) => channel.id === trimmed);
-  if (byId !== undefined) {
-    return byId;
-  }
-  const slug = trimmed.replace(/^#/, "").toLowerCase();
-  const bySlug = channels.filter((channel) => channel.slug.toLowerCase() === slug);
-  if (bySlug.length === 1) {
-    const match = bySlug[0];
-    if (match !== undefined) {
-      return match;
-    }
-  }
-  if (bySlug.length > 1) {
-    const ids = bySlug.map((channel) => channel.id).join(", ");
-    throw new CliError(`Ambiguous channel '#${slug}'; pass channel ID (${ids}).`, {
-      exitCode: EXIT_VALIDATION,
-      payload: { ok: false, error: "ambiguous_channel", message: `Ambiguous channel '#${slug}'.` },
-    });
-  }
-  throw new CliError(`Channel not found: ${trimmed}`, {
-    exitCode: EXIT_RUNTIME,
-    payload: { ok: false, error: "not_found", status: 404, message: `Channel not found: ${trimmed}` },
   });
 }
 

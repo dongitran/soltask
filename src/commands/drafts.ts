@@ -1,26 +1,9 @@
-import { resolve } from "node:path";
 import type { ApiClient } from "../client.js";
-import type { CommandContext, CommandSpec, InputStream, OptionSpec } from "../context.js";
-import {
-  HACKATHON_DRAFTER_HINT,
-  PRIORITIES,
-  TASK_KINDS,
-  generateDraftId,
-  hackathonDrafters,
-  preflightNewTask,
-  splitDraftBody,
-} from "../domain.js";
+import type { CommandContext, CommandSpec, OptionSpec } from "../context.js";
+import { PRIORITIES, generateDraftId, splitDraftBody } from "../domain.js";
 import { CliError, EXIT_CONFLICT, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
-import { readUtf8File } from "../fsutil.js";
 import { displayText, emitJson, errOut, formatTable, formatTimestamp, out } from "../output.js";
-import type {
-  AgentsResponse,
-  Draft,
-  DraftsResponse,
-  Priority,
-  TaskKindId,
-  TaskListResponse,
-} from "../types.js";
+import type { AgentsResponse, Draft, DraftsResponse, Priority, TaskListResponse } from "../types.js";
 import { nonEmptyString, splitCsvList, stripControls, type JsonObject } from "../util.js";
 import { PROGRAM } from "../version.js";
 import {
@@ -31,15 +14,21 @@ import {
   type CreatedTaskResponse,
 } from "./create-helpers.js";
 import { fetchCommunities, waitForLiveCommunities } from "./resolve-task.js";
+import {
+  CLI_TASK_KIND_CHOICES,
+  DRAFT_ID_RE,
+  MAX_BODY_CHARS,
+  MAX_LABELS,
+  MAX_LABEL_LEN,
+  MAX_TITLE_CHARS,
+  validateLabels,
+  type CliTaskKind,
+} from "./shared/constants.js";
+import { readRawTextSource } from "./shared/inputs.js";
+import { runTaskPreflight } from "./shared/preflight-runner.js";
 
 export const MAX_DRAFT_BYTES = 65_536;
-export const MAX_TITLE_CHARS = 200;
-export const MAX_BODY_CHARS = 60_000;
-export const DRAFT_ID_RE = /^[\w-]{16}$/;
-export const MAX_LABELS = 10;
-export const MAX_LABEL_LEN = 40;
-
-const OFFLINE_BLOCKER_SUFFIX = " is down. Send it once the agent is back.";
+export { DRAFT_ID_RE, MAX_BODY_CHARS, MAX_LABELS, MAX_LABEL_LEN, MAX_TITLE_CHARS };
 
 interface BodyInput {
   provided: boolean;
@@ -54,46 +43,12 @@ function titleCaseId(id: string): string {
   return id.replaceAll("-", " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-async function readStdinText(stream: InputStream, maxBytes: number = MAX_DRAFT_BYTES): Promise<string> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
-    total += buf.byteLength;
-    if (total > maxBytes) {
-      throw new CliError(`Stdin input exceeds the ${maxBytes}-byte limit.`, { exitCode: EXIT_VALIDATION });
-    }
-    chunks.push(buf);
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)).replace(/\r\n?/g, "\n");
-  } catch {
-    throw new CliError("Stdin input is not valid UTF-8.", { exitCode: EXIT_VALIDATION });
-  }
-}
-
 async function readBodyInput(ctx: CommandContext): Promise<BodyInput> {
-  const rawBody = ctx.opt("body");
-  const bodyFile = ctx.opt("body-file");
-  const bodyStdin = ctx.flag("body-stdin");
-  const count = (rawBody !== undefined ? 1 : 0) + (bodyFile !== undefined ? 1 : 0) + (bodyStdin ? 1 : 0);
-  if (count > 1) {
-    throw new CliError("Pass only one of --body, --body-file, or --body-stdin.", { exitCode: EXIT_VALIDATION });
+  const { source, raw } = await readRawTextSource(ctx, "body", MAX_DRAFT_BYTES);
+  if (source === null || raw === undefined) {
+    return { provided: false, text: "" };
   }
-  if (rawBody !== undefined) {
-    return { provided: true, text: rawBody.replace(/\r\n?/g, "\n") };
-  }
-  if (bodyFile !== undefined) {
-    const trimmedPath = bodyFile.trim();
-    if (trimmedPath === "") {
-      throw new CliError("--body-file requires a file path.", { exitCode: EXIT_VALIDATION });
-    }
-    return { provided: true, text: readUtf8File(resolve(ctx.io.cwd, trimmedPath), MAX_DRAFT_BYTES) };
-  }
-  if (bodyStdin) {
-    return { provided: true, text: await readStdinText(ctx.io.stdin, MAX_DRAFT_BYTES) };
-  }
-  return { provided: false, text: "" };
+  return { provided: true, text: raw };
 }
 
 async function fetchDrafts(client: ApiClient): Promise<Draft[]> {
@@ -170,21 +125,6 @@ function validateDraftSize(text: string): void {
   }
 }
 
-function validateLabels(labels: readonly string[]): void {
-  if (labels.length > MAX_LABELS) {
-    throw new CliError(`At most ${MAX_LABELS} labels are allowed (got ${labels.length}).`, {
-      exitCode: EXIT_VALIDATION,
-    });
-  }
-  for (const label of labels) {
-    if (label.length === 0 || label.length > MAX_LABEL_LEN) {
-      throw new CliError(`Each label must be 1..${MAX_LABEL_LEN} characters (got '${label}').`, {
-        exitCode: EXIT_VALIDATION,
-      });
-    }
-  }
-}
-
 function validateTaskTextLimits(title: string, body: string): void {
   if (title.length > MAX_TITLE_CHARS) {
     throw new CliError(`Draft title exceeds the ${MAX_TITLE_CHARS}-character limit (got ${title.length}).`, {
@@ -196,10 +136,6 @@ function validateTaskTextLimits(title: string, body: string): void {
       exitCode: EXIT_VALIDATION,
     });
   }
-}
-
-function isOfflineBlocker(blocker: string): boolean {
-  return blocker.endsWith(OFFLINE_BLOCKER_SUFFIX);
 }
 
 /** `draft list`: lists backlog drafts with optional community and text filters. */
@@ -420,6 +356,7 @@ export async function cmdDraftUpdate(ctx: CommandContext): Promise<number> {
 
   await client.request<undefined>("PUT", `/api/drafts/${encodeURIComponent(existing.id)}`, {
     jsonBody: { body: updatedBody },
+    allowEmpty: true,
   });
 
   if (ctx.global.json) {
@@ -461,7 +398,9 @@ export async function cmdDraftDelete(ctx: CommandContext): Promise<number> {
     return EXIT_OK;
   }
 
-  await client.request<undefined>("DELETE", `/api/drafts/${encodeURIComponent(existing.id)}`);
+  await client.request<undefined>("DELETE", `/api/drafts/${encodeURIComponent(existing.id)}`, {
+    allowEmpty: true,
+  });
 
   if (ctx.global.json) {
     emitJson({ ok: true, deleted: true, id: existing.id, community: existing.community });
@@ -474,7 +413,7 @@ export async function cmdDraftDelete(ctx: CommandContext): Promise<number> {
 /** `draft send <DRAFT_ID>`: preflights and sends a draft as a new task, applying optional priority and labels. */
 export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
   const ref = ctx.positionals[0] ?? "";
-  const kind = ctx.opt("kind") as TaskKindId | undefined;
+  const rawKind = ctx.opt("kind") as CliTaskKind | undefined;
   const channelSelector = ctx.opt("channel");
   const entrySelector = ctx.opt("entry");
   const priority = ctx.opt("priority") as Priority | undefined;
@@ -488,7 +427,7 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
   const draft = resolveDraftId(ref, drafts);
   if (
     draft.delivery !== undefined &&
-    (kind !== undefined || channelSelector !== undefined || entrySelector !== undefined)
+    (rawKind !== undefined || channelSelector !== undefined || entrySelector !== undefined)
   ) {
     const message = `Draft '${draft.id}' is waiting for delivery confirmation and cannot override --kind, --channel, or --entry. Use '${PROGRAM} draft retry ${draft.id}' instead.`;
     throw new CliError(message, {
@@ -510,58 +449,19 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
     client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: draft.community } }),
   ]);
 
-  const preflight = preflightNewTask({
+  const { preflight, wireKind, blockers: effectiveBlockers, warnings, ready } = runTaskPreflight({
     community: draft.community,
     title: cleanTitle,
     body: cleanBody,
-    ...(kind === undefined ? {} : { kind }),
+    ...(rawKind === undefined ? {} : { rawKind }),
     ...(channelSelector === undefined ? {} : { channel: channelSelector }),
     ...(entrySelector === undefined ? {} : { entry: entrySelector }),
     channels,
     agents: agentsRes.body.agents,
     tasks: tasksRes.body.tasks,
     ...(draft.delivery === undefined ? {} : { delivery: draft.delivery }),
+    force,
   });
-
-  const warnings = [...preflight.warnings];
-  let effectiveBlockers: string[];
-  if (force) {
-    let bypassedOffline = false;
-    effectiveBlockers = [];
-    for (const blocker of preflight.blockers) {
-      if (isOfflineBlocker(blocker)) {
-        bypassedOffline = true;
-        warnings.push(`${blocker} (bypassed with --force)`);
-      } else {
-        effectiveBlockers.push(blocker);
-      }
-    }
-    // Preflight skips the hackathon drafter check when the entry agent is offline; re-run that structural check under --force.
-    if (
-      bypassedOffline &&
-      draft.delivery === undefined &&
-      kind !== "implementation" &&
-      preflight.template?.id === "hackathons" &&
-      preflight.channel !== null
-    ) {
-      const message = cleanBody !== "" ? `${cleanTitle}\n\n${cleanBody}` : cleanTitle;
-      const [drafter, second] = hackathonDrafters(message);
-      if (drafter === undefined || second !== undefined) {
-        effectiveBlockers.push(HACKATHON_DRAFTER_HINT);
-      } else {
-        const drafterAgent = agentsRes.body.agents.find((agent) => agent.id === drafter && agent.pubkey !== null);
-        if (!Object.hasOwn(preflight.channel.people, drafter) || drafterAgent === undefined) {
-          effectiveBlockers.push("The named drafter is unavailable in #hackathons.");
-        }
-      }
-    }
-  } else {
-    effectiveBlockers = [...preflight.blockers];
-  }
-
-  if (preflight.entry !== null) {
-    assertEventContentBytes(preflight.previewText, "Composed task message");
-  }
 
   if (!ctx.global.json) {
     for (const warning of warnings) {
@@ -578,7 +478,7 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
     title: cleanTitle,
     body: cleanBody,
     draftId: draft.id,
-    ...(kind !== undefined && draft.delivery === undefined ? { kind } : {}),
+    ...(wireKind !== undefined && draft.delivery === undefined ? { kind: wireKind } : {}),
   };
   const metaPayload: JsonObject | null = shouldSetMeta
     ? { priority: effectivePriority, labels }
@@ -586,8 +486,9 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
 
   if (ctx.global.dryRun) {
     const dryDoc: JsonObject = {
-      ok: effectiveBlockers.length === 0,
+      ok: ready,
       dry_run: true,
+      action: "draft.send",
       draft_id: draft.id,
       community: draft.community,
       channel: preflight.channel === null ? null : { id: preflight.channel.id, slug: preflight.channel.slug },
@@ -617,24 +518,21 @@ export async function cmdDraftSend(ctx: CommandContext): Promise<number> {
         const labelText = labels.length > 0 ? labels.map(displayText).join(", ") : "(none)";
         out(`Meta: priority=${displayText(effectivePriority)}, labels=${labelText}`);
       }
-      if (effectiveBlockers.length > 0) {
-        out("Blockers:");
-        for (const blocker of effectiveBlockers) {
-          out(`  - ${displayText(blocker)}`);
-        }
+      for (const blocker of effectiveBlockers) {
+        errOut(`Blocker: ${displayText(blocker)}`);
       }
     }
-    return effectiveBlockers.length === 0 ? EXIT_OK : EXIT_VALIDATION;
+    return ready ? EXIT_OK : EXIT_VALIDATION;
   }
 
-  if (effectiveBlockers.length > 0 || preflight.channel === null || preflight.entry === null) {
+  if (!ready || preflight.channel === null || preflight.entry === null) {
     const reasons = effectiveBlockers.length > 0 ? effectiveBlockers : ["Unable to resolve channel or entry agent."];
     const message = `Cannot send draft '${draft.id}': ${reasons.join(" ")}`;
     throw new CliError(message, {
       exitCode: EXIT_VALIDATION,
       payload: {
         ok: false,
-        error: "preflight_blocked",
+        error: "preflight_failed",
         message,
         blockers: reasons,
         warnings,
@@ -825,7 +723,7 @@ const DRAFT_UPDATE_OPTIONS: Readonly<Record<string, OptionSpec>> = {
 };
 
 const DRAFT_SEND_OPTIONS: Readonly<Record<string, OptionSpec>> = {
-  kind: { type: "string", placeholder: "KIND", choices: Object.keys(TASK_KINDS), description: "Task workflow kind" },
+  kind: { type: "string", placeholder: "KIND", choices: CLI_TASK_KIND_CHOICES, description: "Task workflow kind" },
   channel: { type: "string", placeholder: "SELECTOR", description: "Target channel slug or ID" },
   entry: { type: "string", placeholder: "AGENT", description: "Entry agent ID or display name" },
   priority: { type: "string", placeholder: "LEVEL", choices: PRIORITIES, description: "Initial task priority" },

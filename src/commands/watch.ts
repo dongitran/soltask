@@ -1,9 +1,17 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { CommandContext, CommandSpec } from "../context.js";
-import { REASONS } from "../domain.js";
+import { REASONS, createNameResolver, type NameResolver } from "../domain.js";
 import { CliError, EXIT_AUTH, EXIT_OK, EXIT_VALIDATION, EXIT_WATCH_STOPPED } from "../errors.js";
 import { displayText, emitJsonLine, errOut, formatTimestamp, out } from "../output.js";
-import type { ColumnId, ReasonType, TaskDetailResponse, TaskListResponse, TaskSummary } from "../types.js";
+import type {
+  AgentsResponse,
+  ColumnId,
+  PeopleResponse,
+  ReasonType,
+  TaskDetailResponse,
+  TaskListResponse,
+  TaskSummary,
+} from "../types.js";
 import { splitCsvList, utcNowIso } from "../util.js";
 import { PROGRAM } from "../version.js";
 import { parseColumnFilter } from "./read.js";
@@ -16,6 +24,32 @@ const INITIAL_BACKOFF_MS = 200;
 const MAX_BACKOFF_MS = 2_000;
 const MAX_RETRY_AFTER_MS = 60_000;
 const MAX_TIMEOUT_SECONDS = 2_147_483;
+const STABLE_STREAM_MS = 5_000;
+const STARTUP_DETAIL_SKIP_MS = 1_000;
+const MAX_SEEN_VERSIONS = 1_000;
+
+function taskStateSignature(task: TaskSummary): string {
+  return `${task.col}\0${task.stage ?? ""}\0${task.reason?.type ?? ""}\0${task.last}`;
+}
+
+function taskFingerprint(task: TaskSummary): string {
+  return `${task.version}\0${taskStateSignature(task)}`;
+}
+
+function recordSeenVersion(seen: Map<string, number>, key: string, version: number): void {
+  if (seen.has(key)) {
+    seen.delete(key);
+  }
+  seen.set(key, version);
+  while (seen.size > MAX_SEEN_VERSIONS) {
+    const oldest = seen.keys().next().value;
+    if (oldest !== undefined) {
+      seen.delete(oldest);
+    } else {
+      break;
+    }
+  }
+}
 
 type UntilMatcher =
   | { readonly kind: "col"; readonly col: ColumnId }
@@ -28,7 +62,13 @@ function parseUntilConditions(rawItems: readonly string[]): {
   allowsCanceled: boolean;
   includesBacklog: boolean;
 } {
+  if (rawItems.length === 0) {
+    return { matchers: [], allowsCanceled: false, includesBacklog: false };
+  }
   const tokens = splitCsvList(rawItems);
+  if (tokens.length === 0 || rawItems.some((item) => item.trim() === "")) {
+    throw new CliError("--until cannot be empty.", { exitCode: EXIT_VALIDATION });
+  }
   const matchers: UntilMatcher[] = [];
   let allowsCanceled = false;
   let includesBacklog = false;
@@ -134,7 +174,7 @@ function matchesUntil(task: TaskSummary, matchers: readonly UntilMatcher[]): boo
   });
 }
 
-function emitTaskUpdate(task: TaskSummary, jsonl: boolean): void {
+function emitTaskUpdate(task: TaskSummary, jsonl: boolean, includeCommunity = false): void {
   if (jsonl) {
     emitJsonLine({
       event: "task",
@@ -151,11 +191,14 @@ function emitTaskUpdate(task: TaskSummary, jsonl: boolean): void {
     });
     return;
   }
+  const keyLabel = includeCommunity
+    ? `${displayText(task.community)}:${displayText(task.key)}`
+    : displayText(task.key);
   const stagePart = task.stage !== null ? `/${displayText(task.stage)}` : "";
   const reasonPart =
     task.reason !== undefined ? ` (${displayText(task.reason.type)}: ${displayText(task.reason.label)})` : "";
   out(
-    `[${formatTimestamp(task.last)}] ${displayText(task.key)} [${displayText(task.col)}${stagePart}] ${displayText(task.title)}${reasonPart}`,
+    `[${formatTimestamp(task.last)}] ${keyLabel} [${displayText(task.col)}${stagePart}] ${displayText(task.title)}${reasonPart}`,
   );
 }
 
@@ -248,7 +291,19 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
 
   let target: { community: string; root: string; key: string } | null = null;
   let lastEmittedVersion: number | null = null;
+  let lastEmittedStateSig: string | null = null;
+  let lastEmittedFingerprint: string | null = null;
+  let startupDetailFetchedAtMs: number | null = null;
+  let connectCount = 0;
+  const streamState: { openedAtMs: number | null; retryMs: number | null } = {
+    openedAtMs: null,
+    retryMs: null,
+  };
+  const isStreamStable = (): boolean =>
+    streamState.openedAtMs !== null && Date.now() - streamState.openedAtMs >= STABLE_STREAM_MS;
   let backoffMs = INITIAL_BACKOFF_MS;
+  const seenVersions = new Map<string, number>();
+  const boardEtags = new Map<string, string>();
 
   try {
     // Bound initial task resolution and --wait-live by the same AbortController/timeout/signals.
@@ -256,16 +311,13 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
       if (taskRef !== undefined) {
         const resolved = await resolveTaskTarget(ctx, taskRef, { signal: controller.signal });
         target = { community: resolved.task.community, root: resolved.task.root, key: resolved.task.key };
-        const current =
-          resolved.detail?.task ??
-          (
-            await client.request<TaskDetailResponse>(
-              "GET",
-              `/api/tasks/${encodeURIComponent(target.community)}/${encodeURIComponent(target.root)}`,
-              { signal: controller.signal },
-            )
-          ).body.task;
+        const current = resolved.detail?.task ?? resolved.task;
+        if (resolved.detail !== undefined) {
+          startupDetailFetchedAtMs = Date.now();
+        }
         lastEmittedVersion = current.version;
+        lastEmittedStateSig = taskStateSignature(current);
+        lastEmittedFingerprint = taskFingerprint(current);
         if (untilMatchers.length > 0) {
           if (matchesUntil(current, untilMatchers)) {
             emitTaskUpdate(current, jsonl);
@@ -289,28 +341,81 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
     }
 
     const communityFilter = target?.community ?? configuredCommunity;
+    const showMultiCommunity = target === null && communityFilter === undefined;
+
+    interface TypingLookup {
+      resolver: NameResolver;
+      channels: Map<string, string>;
+    }
+    const typingLookups = new Map<string, TypingLookup>();
+    const loadTypingLookup = async (communityId: string): Promise<TypingLookup | undefined> => {
+      const cached = typingLookups.get(communityId);
+      if (cached !== undefined) {
+        return cached;
+      }
+      try {
+        const [agentsRes, peopleRes, communities] = await Promise.all([
+          client.request<AgentsResponse>("GET", "/api/agents", { query: { community: communityId }, signal: controller.signal }),
+          client.request<PeopleResponse>("GET", "/api/people", { query: { community: communityId }, signal: controller.signal }),
+          client.communities(controller.signal),
+        ]);
+        const channelMap = new Map<string, string>();
+        const comm = communities.find((c) => c.id === communityId);
+        if (comm !== undefined) {
+          for (const ch of comm.channels) {
+            channelMap.set(ch.id, ch.slug);
+          }
+        }
+        const entry: TypingLookup = {
+          resolver: createNameResolver(agentsRes.body.agents, peopleRes.body.people, communityId),
+          channels: channelMap,
+        };
+        typingLookups.set(communityId, entry);
+        return entry;
+      } catch {
+        return undefined;
+      }
+    };
 
     const evaluateTargetTask = (task: TaskSummary, onlyIfNewer: boolean): number | null => {
-      const isNewer = lastEmittedVersion === null || task.version > lastEmittedVersion;
+      const sig = taskStateSignature(task);
+      const fp = taskFingerprint(task);
+      const versionReset = lastEmittedVersion !== null && task.version < lastEmittedVersion;
+      const isNewer =
+        lastEmittedFingerprint === null ||
+        (fp !== lastEmittedFingerprint &&
+          (lastEmittedVersion === null || task.version > lastEmittedVersion || sig !== lastEmittedStateSig));
+      if (versionReset && !isNewer) {
+        lastEmittedVersion = task.version;
+        lastEmittedStateSig = sig;
+        lastEmittedFingerprint = fp;
+      }
+
       const matched = untilMatchers.length > 0 && matchesUntil(task, untilMatchers);
       const canceledStop = untilMatchers.length > 0 && task.col === "canceled" && !allowsCanceled;
 
       const shouldDisplay = (colFilter === null || colFilter.has(task.col)) && (!onlyIfNewer || isNewer);
       if (shouldDisplay) {
         emitTaskUpdate(task, jsonl);
-        lastEmittedVersion = Math.max(lastEmittedVersion ?? task.version, task.version);
+        lastEmittedVersion = task.version;
+        lastEmittedStateSig = sig;
+        lastEmittedFingerprint = fp;
       }
       if (matched) {
         if (!shouldDisplay) {
           emitTaskUpdate(task, jsonl);
-          lastEmittedVersion = Math.max(lastEmittedVersion ?? task.version, task.version);
+          lastEmittedVersion = task.version;
+          lastEmittedStateSig = sig;
+          lastEmittedFingerprint = fp;
         }
         return EXIT_OK;
       }
       if (canceledStop) {
         if (!shouldDisplay) {
           emitTaskUpdate(task, jsonl);
-          lastEmittedVersion = Math.max(lastEmittedVersion ?? task.version, task.version);
+          lastEmittedVersion = task.version;
+          lastEmittedStateSig = sig;
+          lastEmittedFingerprint = fp;
         }
         emitCanceledStop(task, jsonl);
         return EXIT_WATCH_STOPPED;
@@ -319,11 +424,19 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
     };
 
     const onOpen = async (): Promise<void> => {
-      backoffMs = INITIAL_BACKOFF_MS;
+      connectCount += 1;
+      streamState.openedAtMs = Date.now();
       if (isAborted()) {
         return;
       }
       if (target !== null) {
+        if (
+          connectCount === 1 &&
+          startupDetailFetchedAtMs !== null &&
+          Date.now() - startupDetailFetchedAtMs < STARTUP_DETAIL_SKIP_MS
+        ) {
+          return;
+        }
         const detail = await client.request<TaskDetailResponse>(
           "GET",
           `/api/tasks/${encodeURIComponent(target.community)}/${encodeURIComponent(target.root)}`,
@@ -342,30 +455,46 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
             : (await client.communities(controller.signal)).map((community) => community.id);
         const lists = await Promise.all(
           targetIds.map(async (id) => {
-            const res = await client.request<TaskListResponse>("GET", "/api/tasks", {
+            const prevEtag = boardEtags.get(id);
+            const res = await client.request<TaskListResponse | undefined>("GET", "/api/tasks", {
               query: { community: id },
+              ...(prevEtag === undefined ? {} : { etag: prevEtag }),
               signal: controller.signal,
             });
+            if (res.etag !== null) {
+              boardEtags.set(id, res.etag);
+            }
+            if (res.status === 304 || res.body === undefined) {
+              return [];
+            }
             return res.body.tasks;
           }),
         );
         const matchedTask = lists.flat().find((task) => matchesUntil(task, untilMatchers));
         if (matchedTask !== undefined) {
-          emitTaskUpdate(matchedTask, jsonl);
+          emitTaskUpdate(matchedTask, jsonl, showMultiCommunity);
           triggerEarlyExit(EXIT_OK);
         }
       }
     };
 
     while (!isAborted()) {
-      const jitter = addJitter ? Math.floor(Math.random() * Math.min(200, Math.max(1, Math.floor(backoffMs * 0.25)))) : 0;
-      let nextDelayMs = Math.min(MAX_BACKOFF_MS, backoffMs + jitter);
+      streamState.openedAtMs = null;
+      let retryAfterOverrideMs: number | null = null;
       try {
-        for await (const ev of client.streamEvents({ signal: controller.signal, onOpen })) {
+        for await (const ev of client.streamEvents({
+          signal: controller.signal,
+          onOpen,
+          onRetryHint: (ms) => {
+            streamState.retryMs = ms;
+          },
+        })) {
           if (isAborted()) {
             break;
           }
-          backoffMs = INITIAL_BACKOFF_MS;
+          if (isStreamStable()) {
+            backoffMs = INITIAL_BACKOFF_MS;
+          }
 
           switch (ev.event) {
             case "status": {
@@ -398,19 +527,28 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
               if (target !== null && ev.data.root !== target.root) {
                 break;
               }
+              const lookup = await loadTypingLookup(ev.data.community);
+              if (isAborted()) {
+                break;
+              }
+              const actorName = lookup?.resolver.name(ev.data.pubkey) ?? ev.data.pubkey.slice(0, 8);
+              const channelSlug = lookup?.channels.get(ev.data.channel);
+              const channelDisplay = channelSlug !== undefined ? `#${channelSlug}` : ev.data.channel;
               const now = new Date();
               if (jsonl) {
                 emitJsonLine({
                   event: "typing",
                   community: ev.data.community,
                   channel: ev.data.channel,
+                  ...(channelSlug === undefined ? {} : { channel_slug: channelSlug }),
                   root: ev.data.root,
                   pubkey: ev.data.pubkey,
+                  actor_name: actorName,
                   at: utcNowIso(now),
                 });
               } else {
                 out(
-                  `[${formatTimestamp(Math.floor(now.getTime() / 1000))}] typing ${displayText(ev.data.community)} ${displayText(ev.data.pubkey.slice(0, 8))} in ${displayText(ev.data.channel)}`,
+                  `[${formatTimestamp(Math.floor(now.getTime() / 1000))}] typing ${displayText(ev.data.community)} ${displayText(actorName)} in ${displayText(channelDisplay)}`,
                 );
               }
               break;
@@ -418,6 +556,9 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
             case "task": {
               if (target !== null) {
                 if (ev.data.community !== target.community || ev.data.root !== target.root) {
+                  break;
+                }
+                if (lastEmittedVersion !== null && ev.data.version === lastEmittedVersion) {
                   break;
                 }
                 const detail = await client.request<TaskDetailResponse>(
@@ -435,22 +576,27 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
               if (communityFilter !== undefined && ev.data.community !== communityFilter) {
                 break;
               }
+              const seenKey = `${ev.data.community}:${ev.data.root}`;
+              if (seenVersions.get(seenKey) === ev.data.version) {
+                break;
+              }
               const detail = await client.request<TaskDetailResponse>(
                 "GET",
                 `/api/tasks/${encodeURIComponent(ev.data.community)}/${encodeURIComponent(ev.data.root)}`,
                 { signal: controller.signal, allowStatuses: [404] },
               );
+              recordSeenVersion(seenVersions, seenKey, ev.data.version);
               if (detail.status === 404) {
                 break;
               }
               const task = detail.body.task;
               const shouldDisplay = colFilter === null || colFilter.has(task.col);
               if (shouldDisplay) {
-                emitTaskUpdate(task, jsonl);
+                emitTaskUpdate(task, jsonl, showMultiCommunity);
               }
               if (untilMatchers.length > 0 && matchesUntil(task, untilMatchers)) {
                 if (!shouldDisplay) {
-                  emitTaskUpdate(task, jsonl);
+                  emitTaskUpdate(task, jsonl, showMultiCommunity);
                 }
                 return EXIT_OK;
               }
@@ -466,19 +612,27 @@ async function cmdWatch(ctx: CommandContext): Promise<number> {
           throw err;
         }
         if (err instanceof CliError && err.retryAfter !== null && err.retryAfter > 0) {
-          nextDelayMs = Math.min(MAX_RETRY_AFTER_MS, err.retryAfter * 1000);
+          retryAfterOverrideMs = Math.min(MAX_RETRY_AFTER_MS, err.retryAfter * 1000);
         }
       }
 
       if (isAborted()) {
         break;
       }
+      if (isStreamStable()) {
+        backoffMs = INITIAL_BACKOFF_MS;
+      }
+      const baseDelay = streamState.retryMs !== null ? Math.max(streamState.retryMs, backoffMs) : backoffMs;
+      const capDelay = streamState.retryMs !== null ? Math.max(MAX_BACKOFF_MS, streamState.retryMs) : MAX_BACKOFF_MS;
+      const jitter = addJitter ? Math.floor(Math.random() * Math.min(200, Math.max(1, Math.floor(baseDelay * 0.25)))) : 0;
+      const nextDelayMs = retryAfterOverrideMs ?? Math.min(capDelay, baseDelay + jitter);
       try {
         await sleepFn(nextDelayMs, controller.signal);
-      } catch {
+      } catch (err) {
         if (isAborted()) {
           break;
         }
+        throw err;
       }
       backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
     }
@@ -540,7 +694,7 @@ export const watchCommands: readonly CommandSpec[] = [
   {
     name: "watch",
     summary: "Stream realtime SSE task board updates and optionally wait for a condition",
-    usage: "watch [TASK_REF] [--until CONDITIONS] [--col COLS] [--timeout SEC] [--jsonl]",
+    usage: "watch [TASK_REF] [--until CONDITIONS] [--col COLS] [--timeout SEC] [--jsonl] [--include-typing]",
     options: {
       until: {
         type: "string",

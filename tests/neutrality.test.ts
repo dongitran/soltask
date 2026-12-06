@@ -16,6 +16,7 @@ import {
   main,
   maskPath,
   parseDenylist,
+  quoteWindowsArg,
   readTarball,
   sanitizeNpmEnv,
   scanDenylist,
@@ -318,4 +319,52 @@ describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
     expect(out).toContain("check-neutrality: ok");
     expect(readdirSync(pkgDir).filter((name) => name.endsWith(".tgz"))).toEqual([]);
   }, 60_000);
+
+  it("scans an existing tarball via --tarball-file without running npm pack and validates errors", () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dir = mkTempDir();
+    const tarDir = mkTempDir();
+    // Deliberately no package.json or dist/index.js — proves npm pack is never invoked.
+    writeFileSync(join(dir, "ok.txt"), "clean\n");
+    const cleanTgz = join(tarDir, "clean.tgz");
+    writeFileSync(
+      cleanTgz,
+      makeTarGz([
+        ["package/README.md", "# soltask\n"],
+        ["package/dist/index.js", "#!/usr/bin/env node\nexport const ok = true;\n"],
+      ]),
+    );
+    expect(main(["--tarball-file", cleanTgz], { NEUTRALITY_DENYLIST: "forbidden-secret\n" }, dir)).toBe(0);
+    expect(main([`--tarball-file=${cleanTgz}`, "--structural-only"], {}, dir)).toBe(0);
+
+    // Denylist violation inside tarball is caught by --tarball-file
+    const dirtyTgz = join(tarDir, "dirty.tgz");
+    writeFileSync(
+      dirtyTgz,
+      makeTarGz([["package/dist/index.js", "export const leak = 'forbidden-secret';\n"]]),
+    );
+    expect(main(["--tarball-file", dirtyTgz], { NEUTRALITY_DENYLIST: "forbidden-secret\n" }, dir)).toBe(1);
+
+    // Unsafe path outside package/ inside tarball is caught
+    const unsafeTgz = join(tarDir, "unsafe.tgz");
+    writeFileSync(unsafeTgz, makeTarGz([["outside.txt", "escape\n"]]));
+    expect(main(["--tarball-file", unsafeTgz, "--structural-only"], {}, dir)).toBe(1);
+
+    // Mutually exclusive with --tarball, missing file, and corrupt gzip fail with exit 2
+    expect(main(["--tarball", "--tarball-file", cleanTgz, "--structural-only"], {}, dir)).toBe(2);
+    expect(main(["--tarball-file", join(tarDir, "missing.tgz"), "--structural-only"], {}, dir)).toBe(2);
+    const corruptTgz = join(tarDir, "corrupt.tgz");
+    writeFileSync(corruptTgz, "not-a-gzip");
+    expect(main(["--tarball-file", corruptTgz, "--structural-only"], {}, dir)).toBe(2);
+    expect(logSpy).toHaveBeenCalled();
+    expect(errSpy).toHaveBeenCalled();
+  });
+
+  it("escapes % in quoteWindowsArg alongside spaces and cmd.exe metacharacters", () => {
+    expect(quoteWindowsArg("--json")).toBe("--json");
+    expect(quoteWindowsArg("C:\\dir with spaces\\pack")).toBe('"C:\\dir with spaces\\pack"');
+    expect(quoteWindowsArg("C:\\Users\\%USER%\\pack")).toBe("C:\\Users\\^%USER^%\\pack");
+    expect(quoteWindowsArg("C:\\my %TEMP%\\pack")).toBe('"C:\\my "^%"TEMP"^%"\\pack"');
+  });
 });

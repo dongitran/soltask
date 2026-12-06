@@ -22,12 +22,14 @@ and its CI/release workflows.
 
 - **Zero `nsec` persistence.** During `login`, the secret key (`nsec`) is read from `--nsec-stdin`, `--nsec-file`,
   `--nsec`, or `SOLTASK_NSEC`, sent once to `POST /api/session`, and never written to disk, printed to stdout/stderr,
-  or echoed in error messages. Prefer `--nsec-stdin` or `--nsec-file` so the key does not appear in process arguments.
-- **Session storage (`0600` / `0700`).** The server issues a session cookie and a separate unlock key
-  (`X-Task-Board-Key`). `soltask` saves the session atomically with file mode `0600` inside a `0700` directory
+  or echoed in error messages. Passing `--nsec` on argv emits a non-JSON warning on stderr; prefer `--nsec-stdin` or
+  `--nsec-file` so the key does not appear in process arguments.
+- **Session storage (`0600` / `0700`) and cross-process locking.** The server issues a session cookie and a separate
+  unlock key (`X-Task-Board-Key`). `soltask` serializes config mutations under an exclusive `<config>.lock` lockfile
+  (`0600`) and saves the session atomically with file mode `0600` inside a `0700` directory
   (`$XDG_CONFIG_HOME/soltask/config.json` or `~/.config/soltask/config.json` on POSIX; `%APPDATA%\soltask\config.json`
   on Windows). When the server rotates a session cookie via `Set-Cookie`, `soltask` atomically refreshes the saved
-  cookie in place.
+  cookie in place with monotonic `cookie_issued_at` freshness tracking.
 - **Origin binding.** Saved session credentials (cookie + unlock key, or saved bearer token) are bound to the exact
   `[scheme, host, port]` origin that issued them and are never sent to a different `--server` or `SOLTASK_SERVER`
   origin.

@@ -599,6 +599,7 @@ describe("draft commands (list, show, create, update, delete, send, retry)", () 
       expect(JSON.parse(dryOk.stdout)).toMatchObject({
         ok: true,
         dry_run: true,
+        action: "draft.send",
         draft_id: "draft_0000000001",
         community: "team",
         channel: { id: "ch-brainstorm", slug: "brainstorm" },
@@ -617,11 +618,28 @@ describe("draft commands (list, show, create, update, delete, send, retry)", () 
       });
       expect(fake.lastRequest("POST", "/api/tasks")).toBeUndefined();
 
-      // Blocked dry-run (no kind or channel) -> EXIT_VALIDATION
+      // Blocked dry-run (no kind or channel) -> EXIT_VALIDATION, blockers on stderr (matching create --dry-run)
       const dryBlocked = await run(["draft", "send", "draft_0000000001", "--dry-run"], sandbox);
       expect(dryBlocked.code).toBe(EXIT_VALIDATION);
-      expect(dryBlocked.stdout).toContain("Blockers:");
-      expect(dryBlocked.stdout).toContain("Choose a task kind or channel.");
+      expect(dryBlocked.stderr).toContain("Blocker:");
+      expect(dryBlocked.stderr).toContain("Choose a task kind or channel.");
+
+      // Live blocked draft send emits unified error: "preflight_failed"
+      const liveBlocked = await run(["draft", "send", "draft_0000000001", "--json"], sandbox);
+      expect(liveBlocked.code).toBe(EXIT_VALIDATION);
+      expect(JSON.parse(liveBlocked.stdout)).toMatchObject({ ok: false, error: "preflight_failed" });
+
+      // --kind agent alias maps to kind="ask" on the wire with #general / agent-lead defaults
+      fake.state.agents["team"]!.find((a) => a.id === "agent-lead")!.presence = "online";
+      const aliasDry = await run(["draft", "send", "draft_0000000001", "--kind", "agent", "--dry-run", "--json"], sandbox);
+      expect(aliasDry.code).toBe(EXIT_OK);
+      expect(JSON.parse(aliasDry.stdout)).toMatchObject({
+        ok: true,
+        action: "draft.send",
+        channel: { slug: "general" },
+        entry: { id: "agent-lead" },
+        payload: { kind: "ask" },
+      });
 
       // Dry-run text with unknown agent presence warning and meta summary -> emitted cleanly
       fake.state.agents["team"]!.find((a) => a.id === "brainstorm-lead")!.presence = "unknown";

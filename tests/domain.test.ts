@@ -16,14 +16,21 @@ import {
   hackathonDrafters,
   preflightNewTask,
   resolveAgent,
-  resolveChannel,
   resolveTaskRef,
   splitDraftBody,
   templateOf,
   utf8ByteLength,
 } from "../src/domain.js";
+import {
+  ACTIVITY_DECISIONS,
+  ACTIVITY_FAILURES,
+  classifyActivityEvent,
+  classifyEvent,
+  stripMention,
+  threadRoot,
+} from "../src/domain/protocol.js";
 import { EXIT_RUNTIME, EXIT_VALIDATION, type CliError } from "../src/errors.js";
-import type { AgentView, ChannelView, TaskReason, TaskSummary } from "../src/types.js";
+import type { AgentView, ChannelView, NostrEvent, TaskReason, TaskSummary } from "../src/types.js";
 
 const PUB_USER = "a".repeat(64);
 const PUB_BRAINSTORM = "b".repeat(64);
@@ -226,6 +233,9 @@ describe("domain constants and pure helpers", () => {
     expect(agentStatus({ presence: "online", tasks: ["TM-1"], kind: "acp" })).toEqual({ kind: "working", label: "Working" });
     expect(agentStatus({ presence: "online", tasks: [], kind: "acp" })).toEqual({ kind: "idle", label: "Idle" });
     expect(agentStatus({ presence: "away", tasks: [], kind: "acp" })).toEqual({ kind: "away", label: "Away" });
+    expect(agentStatus({ presence: "offline", tasks: [], kind: "machine" })).toEqual({ kind: "key", label: "Machine" });
+    expect(agentStatus({ presence: "offline", tasks: [], kind: "ci" })).toEqual({ kind: "key", label: "Key" });
+    expect(agentStatus({ presence: "offline", tasks: [], kind: "steward" })).toEqual({ kind: "key", label: "Key" });
     expect(agentStatus({ presence: "unknown", tasks: [], kind: "machine" })).toEqual({ kind: "key", label: "Machine" });
     expect(agentStatus({ presence: "unknown", tasks: [], kind: "acp" })).toEqual({ kind: "key", label: "Key" });
 
@@ -269,17 +279,6 @@ describe("resolvers (task, channel, agent)", () => {
     } catch (err) {
       expect((err as CliError).exitCode).toBe(EXIT_RUNTIME);
     }
-  });
-
-  it("resolves channels by UUID or slug (with or without #)", () => {
-    expect(resolveChannel("ch-brainstorm", channels).slug).toBe("brainstorm");
-    expect(resolveChannel("#Hackathons", channels).id).toBe("ch-hackathons");
-    expect(resolveChannel("general", channels).id).toBe("ch-general");
-    expect(() => resolveChannel("", channels)).toThrow(/cannot be empty/);
-    expect(() => resolveChannel("nonexistent", channels)).toThrow(/Channel not found/);
-    expect(() => resolveChannel("dup", [channels[0]!, { ...channels[0]!, id: "ch-2", slug: "dup" }, { ...channels[0]!, id: "ch-3", slug: "dup" }])).toThrow(
-      /Ambiguous/,
-    );
   });
 
   it("resolves agents by ID, display name (with optional @), or 64-hex pubkey", () => {
@@ -615,5 +614,93 @@ describe("preflightNewTask", () => {
     });
     expect(badBoth.ok).toBe(false);
     expect(badBoth.blockers.filter((b) => b === "Brainstorm uses its assigned lead in #brainstorm.")).toHaveLength(1);
+  });
+});
+
+describe("protocol event classifier (src/domain/protocol.ts)", () => {
+  const AGENT = "a".repeat(64);
+  const PERSON = "b".repeat(64);
+  const MACHINE = "c".repeat(64);
+  const protoCtx = {
+    isPerson: (pk: string) => pk.toLowerCase() !== AGENT && pk.toLowerCase() !== MACHINE,
+    isMachine: (pk: string) => pk.toLowerCase() === MACHINE,
+    agentNames: ["Agent Lead", "Brainstorm Lead", "Infra Reviewer", "Machine Agent"],
+  };
+  let seq = 0;
+  const mkEvent = (pubkey: string, content: string, tags: string[][] = [], kind = 9): NostrEvent => ({
+    id: (++seq).toString(16).padStart(64, "0"),
+    pubkey,
+    created_at: 100 + seq,
+    kind,
+    tags: [["h", "chan"], ...tags],
+    content,
+    sig: "",
+  });
+  const replyTag = ["e", "e".repeat(64), "", "reply"];
+
+  it("matches exact first-line pinned forms and live failure/decision sets without false positives", () => {
+    expect(stripMention("@Agent Lead, @Machine Agent: publish", protoCtx.agentNames)).toBe("publish");
+    expect(threadRoot(mkEvent(PERSON, "reply", [replyTag]))).toBe("e".repeat(64));
+
+    for (const [text, expectedSig] of [
+      ["⚠️ I couldn’t process the last request after 3 tries", "acp-failed"],
+      ["❌ plan failed — job 456", "failed"],
+      ["⛔ Brief v2 is not offered: the save lane is closed", "refused"],
+      ["⛔ Cannot publish — MR !7 has conflicts", "cannot-publish"],
+      ["🗺️ Weekly digest · blocked", "plan-blocked"],
+      ["⛔ CI BLOCKED — lint failed on MR !99", "ci-blocked"],
+      ["⛔ BLOCKED (Infra Reviewer) — MR !7 @ abc1234", "review-blocked"],
+    ] as const) {
+      const ev = mkEvent(AGENT, text);
+      expect(classifyEvent(ev, protoCtx).sig).toBe(expectedSig);
+      expect(ACTIVITY_FAILURES.has(expectedSig)).toBe(true);
+      expect(classifyActivityEvent(ev, protoCtx).isFailure).toBe(true);
+    }
+
+    expect(classifyActivityEvent(mkEvent(MACHINE, "Rejected", [["canon-reject", "1"]]), protoCtx)).toMatchObject({
+      signal: "card-rejected",
+      isFailure: true,
+    });
+    expect(classifyActivityEvent(mkEvent(MACHINE, "Watchdog escalation", [["wd-escalate", "1"]]), protoCtx)).toMatchObject({
+      signal: "wd-escalate",
+      isFailure: true,
+    });
+
+    // Non-failure forms & normal prose MUST NOT false-positive as failures
+    expect(classifyActivityEvent(mkEvent(AGENT, "❌ Not reproduced — works fine"), protoCtx)).toMatchObject({
+      signal: "not-reproduced",
+      isFailure: false,
+    });
+    expect(
+      classifyActivityEvent(mkEvent(AGENT, "@User Both blockers resolved and previous failed job passed"), protoCtx),
+    ).toMatchObject({
+      signal: "agent",
+      isFailure: false,
+    });
+    expect(classifyActivityEvent(mkEvent(PERSON, "🗑️ Canceled — completed verification", [replyTag]), protoCtx)).toMatchObject({
+      signal: "closed",
+      isFailure: false,
+      isPerson: true,
+    });
+
+    // Decisions (card, approve, reject, decide) -> in ACTIVITY_DECISIONS (--type cards)
+    for (const [ev, expectedSig] of [
+      [mkEvent(MACHINE, "Card", [["canon-card", "1", "p", "7", "f".repeat(40), "HIGH"]]), "card"],
+      [mkEvent(PERSON, "@Agent Lead approve", [replyTag]), "approve"],
+      [mkEvent(PERSON, "reject: missing tests", [replyTag]), "reject"],
+      [mkEvent(PERSON, "Accepted: looks good", [replyTag]), "decide"],
+    ] as const) {
+      const res = classifyActivityEvent(ev, protoCtx);
+      expect(res.signal).toBe(expectedSig);
+      expect(ACTIVITY_DECISIONS.has(expectedSig)).toBe(true);
+      expect(res.isCard).toBe(true);
+      expect(res.isFailure).toBe(false);
+    }
+
+    expect(classifyActivityEvent(mkEvent(PERSON, "✅", [replyTag], 7), protoCtx)).toMatchObject({
+      signal: "reaction",
+      isFailure: false,
+      isPerson: true,
+    });
   });
 });

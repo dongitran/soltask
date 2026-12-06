@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, EXIT_VALIDATION } from "./errors.js";
@@ -12,6 +12,7 @@ export const ENV_UNLOCK_KEY = "SOLTASK_UNLOCK_KEY";
 export const ENV_TOKEN = "SOLTASK_TOKEN";
 export const ENV_NSEC = "SOLTASK_NSEC";
 export const ENV_COMMUNITY = "SOLTASK_COMMUNITY";
+export const ENV_SSE_IDLE_MS = "SOLTASK_SSE_IDLE_MS";
 export const MAX_CONFIG_BYTES = 1024 * 1024;
 export const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 export const COOKIE_VALUE_RE = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
@@ -41,6 +42,7 @@ export const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localh
 export const SESSION_CONFIG_KEYS = [
   "cookie_name",
   "cookie_value",
+  "cookie_issued_at",
   "unlock",
   "token",
   "pubkey",
@@ -259,8 +261,9 @@ export function resolveConfigPath(cliConfig?: string | null, context: PathContex
   const env = context.env ?? process.env;
   const platform = context.platform ?? process.platform;
   const home = context.home ?? homedir();
-  if (cliConfig !== undefined && cliConfig !== null && cliConfig !== "") {
-    return expandHome(cliConfig, home);
+  const trimmedCli = typeof cliConfig === "string" ? cliConfig.trim() : "";
+  if (trimmedCli !== "") {
+    return expandHome(trimmedCli, home);
   }
   const fromEnv = nonEmptyString(env[ENV_CONFIG]);
   if (fromEnv !== undefined) {
@@ -274,7 +277,7 @@ export function resolveConfigPath(cliConfig?: string | null, context: PathContex
 }
 
 /** The directory holding the config file must be a real directory: through a link, credentials could leak. */
-function refuseLinkedDirectory(path: string, action: "read" | "write"): void {
+export function refuseLinkedDirectory(path: string, action: "read" | "write"): void {
   const dir = dirname(path);
   if (tryLstat(dir)?.isSymbolicLink() === true) {
     throw new CliError(`Refusing to ${action} the config file through a symbolic link: ${dir}`, { exitCode: EXIT_RUNTIME });
@@ -344,9 +347,9 @@ export function loadConfig(path: string): JsonObject {
 
 /** Writes the config atomically with mode 0600 in a 0700 directory. Secret keys (`nsec`, `password`) are never persisted. */
 export function saveConfig(path: string, data: Readonly<JsonObject>): void {
-  const clean: JsonObject = {};
+  const clean: JsonObject = Object.create(null) as JsonObject;
   for (const [key, value] of Object.entries(data)) {
-    if (!FORBIDDEN_CONFIG_KEYS.has(key)) {
+    if (key !== "__proto__" && !FORBIDDEN_CONFIG_KEYS.has(key)) {
       clean[key] = value;
     }
   }
@@ -388,7 +391,11 @@ export interface ConfigFileCheck {
 }
 
 /** Looks at the config file's type and permissions without reading it. */
-export function inspectConfigFile(path: string, platform: NodeJS.Platform = process.platform): ConfigFileCheck {
+export function inspectConfigFile(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+  currentUid?: number,
+): ConfigFileCheck {
   let stats: Stats | undefined;
   let dirStats: Stats | undefined;
   const dir = dirname(path);
@@ -417,15 +424,32 @@ export function inspectConfigFile(path: string, platform: NodeJS.Platform = proc
       detail: `Windows ACLs apply, POSIX modes are not enforced; keep ${path} readable by your account only`,
     };
   }
+  let targetDir: string;
+  let targetDirStats: Stats;
+  try {
+    targetDir = realpathSync(dir);
+    targetDirStats = statSync(targetDir);
+  } catch (err) {
+    return { exists: true, ok: false, problem: "unsafe", detail: `Could not inspect ${dir}: ${errorMessage(err)}` };
+  }
+  const expectedUid = currentUid ?? process.getuid?.();
+  if (expectedUid !== undefined && targetDirStats.uid !== expectedUid) {
+    return {
+      exists: true,
+      ok: false,
+      problem: "unsafe",
+      detail: `resolved config directory ${targetDir} is owned by uid ${targetDirStats.uid} (expected ${expectedUid})`,
+    };
+  }
   const mode = stats.mode & 0o777;
   const fileBad = (mode & 0o077) !== 0;
-  const badDirMode = dirStats !== undefined && (dirStats.mode & 0o022) !== 0 ? (dirStats.mode & 0o777) : null;
+  const badDirMode = (targetDirStats.mode & 0o022) !== 0 ? (targetDirStats.mode & 0o777) : null;
   if (fileBad && badDirMode !== null) {
     return {
       exists: true,
       ok: false,
       problem: "permissions",
-      detail: `0${mode.toString(8)} (${path}); parent directory ${dir} has mode 0${badDirMode.toString(8)} (group/other-writable); run chmod 600 on the file and chmod 700 on the directory`,
+      detail: `0${mode.toString(8)} (${path}); parent directory ${targetDir} has mode 0${badDirMode.toString(8)} (group/other-writable); run chmod 600 on the file and chmod 700 on the directory`,
     };
   }
   if (fileBad) {
@@ -436,7 +460,7 @@ export function inspectConfigFile(path: string, platform: NodeJS.Platform = proc
       exists: true,
       ok: false,
       problem: "permissions",
-      detail: `parent directory ${dir} has mode 0${badDirMode.toString(8)} (group/other-writable); run chmod 700 on it`,
+      detail: `parent directory ${targetDir} has mode 0${badDirMode.toString(8)} (group/other-writable); run chmod 700 on it`,
     };
   }
   return { exists: true, ok: true, detail: `0${mode.toString(8)} (${path})` };
@@ -463,6 +487,19 @@ export function configPermWarning(path: string, platform: NodeJS.Platform = proc
 export function resolveServer(flagServer: string | undefined, cfg: Readonly<JsonObject>, env: NodeJS.ProcessEnv = process.env): string {
   const raw = nonEmptyString(flagServer) ?? nonEmptyString(env[ENV_SERVER]) ?? nonEmptyString(cfg["server"]);
   return normalizeServerUrl(raw);
+}
+
+/** Parses `SOLTASK_SSE_IDLE_MS` (positive integer ms), or returns undefined when unset. */
+export function resolveSseIdleTimeoutMs(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const raw = nonEmptyString(env[ENV_SSE_IDLE_MS]);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new CliError(`${ENV_SSE_IDLE_MS} must be a positive number of milliseconds.`, { exitCode: EXIT_VALIDATION });
+  }
+  return Math.max(1, Math.round(value));
 }
 
 /** `--community`, then `SOLTASK_COMMUNITY`, then saved default `community` in config. */

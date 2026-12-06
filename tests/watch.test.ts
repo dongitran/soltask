@@ -94,7 +94,7 @@ describe("watch command (realtime SSE streaming)", () => {
     const watchPromise = run(["watch", "TM-2", "--until", "done,approve", "--jsonl"], sandbox);
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
     // Wait until onOpen reconciliation GET completes before mutating task2 for the review event
-    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 1);
     const getsBeforeReview = fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length;
 
     // Unrelated task & typing should be ignored
@@ -145,7 +145,7 @@ describe("watch command (realtime SSE streaming)", () => {
 
     const watchPromise = run(["watch", "TM-2", "--until", "done"], sandbox);
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
-    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 1);
 
     const task2 = fake.state.tasks.get(`team:${root2}`);
     if (task2 !== undefined) {
@@ -307,6 +307,8 @@ describe("watch command (realtime SSE streaming)", () => {
   it("validates --until, --col, --timeout and supports --wait-live before streaming", async () => {
     await signIn(fake, sandbox);
 
+    expect((await run(["watch", "--until", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+    expect((await run(["watch", "--col", ""], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["watch", "--until", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["watch", "--until", "col:bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["watch", "--until", "reason:bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
@@ -336,7 +338,7 @@ describe("watch command (realtime SSE streaming)", () => {
     // Text mode typing + --col filtering where final --until match is still emitted
     const textWatch = run(["watch", "TM-2", "--include-typing", "--col", "needs", "--until", "col:canceled"], sandbox);
     await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
-    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 1);
 
     // Typing for wrong root is ignored; typing for target root is printed in text mode
     fake.pushEvent("typing", { community: "team", channel: "ch-general", root: "11".repeat(32), pubkey: TEST_AGENT_LEAD_PUBKEY });
@@ -402,7 +404,7 @@ describe("watch command (realtime SSE streaming)", () => {
       sleepFn: async () => undefined,
     });
     await waitFor(() => fake.requests.filter((r) => r.path === "/api/stream").length === 1);
-    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 2);
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 1);
     // Drop stream, mutate while disconnected (NO pushEvent!)
     task2.summary.col = "done";
     task2.state.col = "done";
@@ -473,5 +475,183 @@ describe("watch command (realtime SSE streaming)", () => {
     expect(dirtyWatch.code).toBe(EXIT_OK);
     expect(dirtyWatch.stdout).not.toContain("\x1b");
     expect(dirtyWatch.stderr).toContain("draft list");
+  });
+
+  it("grows backoff on fast-closing streams even after status frames, detects version resets, deduplicates burst GETs, passes etag on board reconnects, and rethrows sleepFn bugs", async () => {
+    await signIn(fake, sandbox);
+    const root1 = "11".repeat(32);
+    const root2 = "33".repeat(32);
+    const task2 = fake.state.tasks.get(`team:${root2}`)!;
+
+    // 1. Fast-closing stream that sends opening status frame MUST NOT reset backoffMs (200 -> 400 -> 800)
+    const fastDelays: number[] = [];
+    let connectAttempts = 0;
+    const fastCloseFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/stream")) {
+        connectAttempts += 1;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode('event: status\ndata: {"community":"team","state":"live","degradedSince":null}\n\n'),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return fetch(input, init);
+    };
+    const fastClose = await run(["watch", "-c", "team", "--jsonl"], sandbox, {
+      clientOptions: { fetchFn: fastCloseFetch },
+      sleepFn: async (ms) => {
+        fastDelays.push(ms);
+        if (fastDelays.length >= 3) {
+          throw new Error("stop_after_three");
+        }
+      },
+    });
+    // Non-abort sleepFn exception is rethrown cleanly (not silently swallowed!)
+    expect(fastClose.code).toBe(EXIT_RUNTIME);
+    expect(connectAttempts).toBe(3);
+    expect(fastDelays).toEqual([200, 400, 800]);
+
+    // 2. Targeted watch: server restart resetting version (10 -> 1) still emits state change, and duplicate version skips detail GET
+    task2.summary.col = "working";
+    task2.summary.stage = "impl";
+    task2.summary.version = 10;
+    task2.state.col = "working";
+    task2.state.stage = "impl";
+    fake.requests.length = 0;
+    const resetWatch = run(["watch", "TM-2", "--until", "done", "--jsonl"], sandbox);
+    await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= 1);
+    const detailCountBeforeDup = fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length;
+
+    // Duplicate version 10 event MUST NOT trigger a redundant detail GET
+    fake.pushEvent("task", { community: "team", root: root2, version: 10 });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length).toBe(detailCountBeforeDup);
+
+    // Server restart drops version 10 -> 1 with real state transition (stage -> review), then version 2 -> done
+    task2.summary.stage = "review";
+    task2.summary.version = 1;
+    task2.state.stage = "review";
+    fake.pushEvent("task", { community: "team", root: root2, version: 1 });
+    await waitFor(() => fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`).length >= detailCountBeforeDup + 1);
+
+    task2.summary.col = "done";
+    task2.summary.stage = "deployed";
+    task2.summary.version = 2;
+    task2.state.col = "done";
+    task2.state.stage = "deployed";
+    fake.pushEvent("task", { community: "team", root: root2, version: 2 });
+
+    const resetRes = await resetWatch;
+    expect(resetRes.code).toBe(EXIT_OK);
+    const resetTasks = parseJsonLines(resetRes.stdout).filter((ev) => ev["event"] === "task");
+    expect(resetTasks.map((ev) => [ev["version"], ev["stage"], ev["col"]])).toEqual([
+      [1, "review", "working"],
+      [2, "deployed", "done"],
+    ]);
+
+    // 3. Board-wide watch deduplicates repeated (community, root, version) bursts AND skips duplicate detail GETs
+    fake.requests.length = 0;
+    const dedupPromise = run(["watch", "-c", "team", "--timeout", "0.18", "--jsonl"], sandbox);
+    await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    fake.pushEvent("task", { community: "team", root: root1, version: 42 });
+    fake.pushEvent("task", { community: "team", root: root1, version: 42 });
+    fake.pushEvent("task", { community: "team", root: root1, version: 42 });
+    const dedupRes = await dedupPromise;
+    expect(dedupRes.code).toBe(EXIT_OK);
+    expect(fake.requests.filter((r) => r.path === `/api/tasks/team/${root1}`)).toHaveLength(1);
+
+    // 4. Board-wide --until reconnect passes If-None-Match (etag) on subsequent onOpen checks
+    task2.summary.col = "working";
+    task2.state.col = "working";
+    const tm1 = fake.state.tasks.get(`team:${root1}`)!;
+    const prevTm1Col = tm1.summary.col;
+    tm1.summary.col = "working";
+    tm1.state.col = "working";
+    fake.requests.length = 0;
+    const etagWatch = run(["watch", "-c", "team", "--until", "done", "--timeout", "1", "--jsonl"], sandbox, {
+      sleepFn: async () => undefined,
+    });
+    await waitFor(() => fake.requests.filter((r) => r.path === "/api/tasks").length >= 1);
+    fake.closeStreams();
+    await waitFor(() => fake.requests.filter((r) => r.path === "/api/tasks").length >= 2);
+    const secondTasksReq = fake.requests.filter((r) => r.path === "/api/tasks")[1];
+    expect(secondTasksReq?.headers["if-none-match"]).toBeDefined();
+    task2.summary.col = "done";
+    task2.state.col = "done";
+    task2.summary.version = 30;
+    fake.pushEvent("task", { community: "team", root: root2, version: 30 });
+    expect((await etagWatch).code).toBe(EXIT_OK);
+    tm1.summary.col = prevTm1Col;
+    tm1.state.col = prevTm1Col;
+
+    // 5. 64-hex direct ref skips redundant initial onOpen detail GET (1 detail GET total on startup)
+    task2.summary.col = "working";
+    task2.state.col = "working";
+    task2.summary.version = 31;
+    fake.requests.length = 0;
+    const hexWatch = run(["watch", `team:${root2}`, "--until", "done", "--timeout", "0.12", "--jsonl"], sandbox);
+    await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    const hexRes = await hexWatch;
+    expect(hexRes.code).toBe(EXIT_WATCH_STOPPED);
+    expect(fake.requests.filter((r) => r.path === `/api/tasks/team/${root2}`)).toHaveLength(1);
+
+    // 6. SOLTASK_SSE_IDLE_MS env var triggers reconnect and onOpen reconciliation on silent stream
+    fake.requests.length = 0;
+    let idleAttempt = 0;
+    const silentOnceFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/stream")) {
+        idleAttempt += 1;
+        if (idleAttempt === 1) {
+          return new Response(
+            new ReadableStream({
+              start() {
+                // Silent socket hang; task completes AFTER initial onOpen while stream is silent
+                setTimeout(() => {
+                  task2.summary.col = "done";
+                  task2.state.col = "done";
+                  task2.summary.version = 32;
+                }, 25);
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+      }
+      return fetch(input, init);
+    };
+    const idleReconnect = await run(["watch", "TM-2", "--until", "done", "--timeout", "2", "--jsonl"], sandbox, {
+      env: { SOLTASK_SSE_IDLE_MS: "50" },
+      clientOptions: { fetchFn: silentOnceFetch },
+      sleepFn: async () => undefined,
+    });
+    expect(idleReconnect.code).toBe(EXIT_OK);
+    expect(idleAttempt).toBe(2);
+
+    // 7. watch --help documents [--include-typing]; --include-typing resolves agent & channel names lazily; multi-community task lines include community
+    const watchHelp = await run(["watch", "--help"], sandbox);
+    expect(watchHelp.code).toBe(EXIT_OK);
+    expect(watchHelp.stdout).toContain("[--include-typing]");
+
+    fake.requests.length = 0;
+    const multiTextPromise = run(["watch", "--include-typing", "--timeout", "0.22"], sandbox);
+    await waitFor(() => fake.requests.some((r) => r.path === "/api/stream"));
+    // No agents/people fetched before a typing event arrives
+    expect(fake.requests.some((r) => r.path === "/api/agents")).toBe(false);
+    fake.pushEvent("typing", { community: "team", channel: "ch-general", root: root2, pubkey: TEST_AGENT_LEAD_PUBKEY });
+    fake.pushEvent("task", { community: "team", root: root1, version: 55 });
+    const multiTextRes = await multiTextPromise;
+    expect(multiTextRes.code).toBe(EXIT_OK);
+    expect(multiTextRes.stdout).toContain("Agent Lead");
+    expect(multiTextRes.stdout).toContain("#general");
+    expect(multiTextRes.stdout).toContain("team:TM-1");
   });
 });

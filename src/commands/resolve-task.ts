@@ -4,8 +4,33 @@ import { resolveTaskRef } from "../domain.js";
 import { CliError, EXIT_VALIDATION } from "../errors.js";
 import { displayText, errOut } from "../output.js";
 import type { CommunityView, LinkState, TaskDetailResponse, TaskListResponse, TaskSummary } from "../types.js";
+import type { JsonObject } from "../util.js";
+import { HEX64 } from "./shared/constants.js";
 
-const HEX64 = /^[0-9a-f]{64}$/i;
+function normalizeSingleTaskNotFound(err: unknown): never {
+  if (err instanceof CliError && err.payload["status"] === 404) {
+    const rawError = typeof err.payload["error"] === "string" ? err.payload["error"] : undefined;
+    const existingServerError = typeof err.payload["server_error"] === "string" ? err.payload["server_error"] : undefined;
+    const payload: JsonObject = {
+      ...err.payload,
+      ok: false,
+      error: "not_found",
+      status: 404,
+      ...(existingServerError !== undefined
+        ? { server_error: existingServerError }
+        : rawError !== undefined && rawError !== "not_found"
+          ? { server_error: rawError }
+          : {}),
+    };
+    throw new CliError(err.message, {
+      exitCode: err.exitCode,
+      payload,
+      retryable: err.retryable,
+      retryAfter: err.retryAfter,
+    });
+  }
+  throw err;
+}
 
 export interface CommunitySyncSummary {
   id: string;
@@ -130,11 +155,13 @@ export async function resolveTaskTarget(
     if (isHex64) {
       const rootLower = ref.toLowerCase();
       const [detailRes, fetchedCommunities] = await Promise.all([
-        client.request<TaskDetailResponse>(
-          "GET",
-          `/api/tasks/${encodeURIComponent(knownCommunity)}/${encodeURIComponent(rootLower)}`,
-          reqSignalOpt,
-        ),
+        client
+          .request<TaskDetailResponse>(
+            "GET",
+            `/api/tasks/${encodeURIComponent(knownCommunity)}/${encodeURIComponent(rootLower)}`,
+            reqSignalOpt,
+          )
+          .catch(normalizeSingleTaskNotFound),
         communities === undefined && includeCommunities ? client.communities(signal) : Promise.resolve(communities),
       ]);
       const finalCommunities = communities ?? fetchedCommunities;
@@ -257,11 +284,13 @@ export async function resolveTaskDetail(
       syncStatus: resolved.syncStatus,
     };
   }
-  const detailRes = await client.request<TaskDetailResponse>(
-    "GET",
-    `/api/tasks/${encodeURIComponent(resolved.task.community)}/${encodeURIComponent(resolved.task.root)}`,
-    options.signal === undefined ? {} : { signal: options.signal },
-  );
+  const detailRes = await client
+    .request<TaskDetailResponse>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(resolved.task.community)}/${encodeURIComponent(resolved.task.root)}`,
+      options.signal === undefined ? {} : { signal: options.signal },
+    )
+    .catch(normalizeSingleTaskNotFound);
   return {
     client,
     detail: detailRes.body,

@@ -4,29 +4,12 @@ import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { displayText, emitJson, out } from "../output.js";
 import type { Priority } from "../types.js";
 import { splitCsvList, type JsonObject } from "../util.js";
-import { resolveTaskDetail } from "./resolve-task.js";
-
-const MAX_LABELS = 10;
-const MAX_LABEL_LEN = 40;
+import { resolveTaskTarget } from "./resolve-task.js";
+import { validateLabels } from "./shared/constants.js";
 
 interface MetaUpdateResponse {
   priority: Priority;
   labels: string[];
-}
-
-function validateLabels(labels: readonly string[]): void {
-  if (labels.length > MAX_LABELS) {
-    throw new CliError(`At most ${MAX_LABELS} labels are allowed (got ${labels.length}).`, {
-      exitCode: EXIT_VALIDATION,
-    });
-  }
-  for (const label of labels) {
-    if (label.length === 0 || label.length > MAX_LABEL_LEN) {
-      throw new CliError(`Each label must be 1..${MAX_LABEL_LEN} characters (got '${label}').`, {
-        exitCode: EXIT_VALIDATION,
-      });
-    }
-  }
 }
 
 function formatLabelsText(labels: readonly string[]): string {
@@ -58,17 +41,23 @@ export async function cmdMeta(ctx: CommandContext): Promise<number> {
     });
   }
 
+  const parsedLabels = splitCsvList(rawLabels);
+  if (hasLabels && (parsedLabels.length === 0 || rawLabels.some((item) => item.trim() === ""))) {
+    throw new CliError("--labels requires at least one non-empty label; use --clear-labels to clear all labels.", {
+      exitCode: EXIT_VALIDATION,
+    });
+  }
   const toAdd = splitCsvList(rawAddLabels);
   const toRemoveList = splitCsvList(rawRemoveLabels);
-  if (hasAddLabels && toAdd.length === 0) {
+  if (hasAddLabels && (toAdd.length === 0 || rawAddLabels.some((item) => item.trim() === ""))) {
     throw new CliError("--add-label requires at least one non-empty label.", { exitCode: EXIT_VALIDATION });
   }
-  if (hasRemoveLabels && toRemoveList.length === 0) {
+  if (hasRemoveLabels && (toRemoveList.length === 0 || rawRemoveLabels.some((item) => item.trim() === ""))) {
     throw new CliError("--remove-label requires at least one non-empty label.", { exitCode: EXIT_VALIDATION });
   }
 
-  const { client, detail } = await resolveTaskDetail(ctx, ref);
-  const task = detail.task;
+  const client = ctx.client();
+  const { task } = await resolveTaskTarget(ctx, ref);
 
   const isUpdate = optPriority !== undefined || hasLabels || clearLabels || hasAddLabels || hasRemoveLabels;
   if (!isUpdate) {
@@ -93,7 +82,7 @@ export async function cmdMeta(ctx: CommandContext): Promise<number> {
   if (clearLabels) {
     nextLabels = [];
   } else if (hasLabels) {
-    nextLabels = splitCsvList(rawLabels);
+    nextLabels = parsedLabels;
   } else if (hasAddLabels || hasRemoveLabels) {
     const toRemove = new Set(toRemoveList);
     const merged: string[] = [];

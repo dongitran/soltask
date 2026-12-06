@@ -91,8 +91,82 @@ function firstPositional(args: readonly string[], options: ParseOptions): { valu
   return undefined;
 }
 
+const DASH_DRAFT_ID_RE = /^-[\w-]{15}$/;
+
 function without(args: readonly string[], index: number): string[] {
   return args.filter((_, position) => position !== index);
+}
+
+/**
+ * Extracts leading-dash 16-char base64url draft IDs (`-…` / `--…`) as positionals before strict `parseArgs`,
+ * stopping at `--` and skipping values consumed by string-taking options so real options stay parsed strictly.
+ */
+function extractDashDraftIds(
+  args: readonly string[],
+  options: ParseOptions,
+): { args: string[]; draftIds: string[] } {
+  const longTypes = new Map<string, "boolean" | "string">();
+  const shortTypes = new Map<string, "boolean" | "string">();
+  for (const [name, spec] of Object.entries(options)) {
+    longTypes.set(name, spec.type);
+    if (spec.short !== undefined) {
+      shortTypes.set(spec.short, spec.type);
+    }
+  }
+  const filtered: string[] = [];
+  const draftIds: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === undefined) {
+      continue;
+    }
+    if (token === "--") {
+      filtered.push(...args.slice(i));
+      break;
+    }
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      const name = eq === -1 ? token.slice(2) : token.slice(2, eq);
+      const kind = longTypes.get(name);
+      if (kind !== undefined) {
+        filtered.push(token);
+        if (eq === -1 && kind === "string" && i + 1 < args.length) {
+          const next = args[i + 1];
+          if (next !== undefined) {
+            filtered.push(next);
+            i += 1;
+          }
+        }
+        continue;
+      }
+      if (DASH_DRAFT_ID_RE.test(token)) {
+        draftIds.push(token);
+        continue;
+      }
+      filtered.push(token);
+      continue;
+    }
+    if (token.length === 2 && token.startsWith("-")) {
+      const kind = shortTypes.get(token[1] ?? "");
+      if (kind !== undefined) {
+        filtered.push(token);
+        if (kind === "string" && i + 1 < args.length) {
+          const next = args[i + 1];
+          if (next !== undefined) {
+            filtered.push(next);
+            i += 1;
+          }
+        }
+        continue;
+      }
+    }
+    if (DASH_DRAFT_ID_RE.test(token)) {
+      draftIds.push(token);
+      continue;
+    }
+    filtered.push(token);
+  }
+  return { args: filtered, draftIds };
 }
 
 interface Parsed {
@@ -138,11 +212,14 @@ function parseCommandLine(argv: readonly string[], registry: readonly CommandSpe
   }
 
   const spec = path[path.length - 1];
+  const parseOpts = toParseOptions(GLOBAL_OPTIONS, ...path.map((step) => step.options));
+  const expectsDraftId = path[0]?.name === "draft" && (spec?.positionals?.max ?? 0) > 0;
+  const prepared = expectsDraftId ? extractDashDraftIds(rest, parseOpts) : { args: rest, draftIds: [] };
   let parsed;
   try {
     parsed = parseArgs({
-      args: rest,
-      options: toParseOptions(GLOBAL_OPTIONS, ...path.map((step) => step.options)),
+      args: prepared.args,
+      options: parseOpts,
       strict: true,
       allowPositionals: true,
     });
@@ -159,7 +236,7 @@ function parseCommandLine(argv: readonly string[], registry: readonly CommandSpe
     path,
     spec,
     values,
-    positionals: parsed.positionals,
+    positionals: [...parsed.positionals, ...prepared.draftIds],
     global: {
       server: typeof values["server"] === "string" ? values["server"] : undefined,
       config: typeof values["config"] === "string" ? values["config"] : undefined,

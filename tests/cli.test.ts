@@ -231,4 +231,86 @@ describe("cli argument parsing, help, version, and errors", () => {
     renew?.({ name: "task_board_session_80", value: "wrong_origin_sid" });
     expect(loadConfig(sandbox.configPath)["cookie_value"]).toBe("other_origin_sid");
   });
+
+  it("parses leading-dash base64url draft IDs (-... and --...) as positionals while keeping strict option parsing", async () => {
+    const singleDashId = "-aBcDeFgHiJkLmNo";
+    const doubleDashId = "--BcDeFgHiJkLmNo";
+    const shortClashId = "-cBcDeFgHiJkLmNo";
+    const mockDrafts = [
+      { id: singleDashId, community: "team", body: "Single dash title\n\nBody 1", createdAt: 100, updatedAt: 200 },
+      {
+        id: doubleDashId,
+        community: "team",
+        body: "Double dash title\n\nBody 2",
+        createdAt: 100,
+        updatedAt: 200,
+        delivery: { channel: "ch-brainstorm", entry: "brainstorm-lead" },
+      },
+      { id: shortClashId, community: "team", body: "Short clash title\n\nBody 3", createdAt: 100, updatedAt: 200 },
+    ];
+    const draftsFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ drafts: mockDrafts }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const baseOpts = {
+      env: { SOLTASK_SERVER: "https://board.example.com", SOLTASK_TOKEN: "tok_example123" },
+      clientOptions: { fetchFn: draftsFetch },
+    };
+
+    // Single-dash and double-dash draft IDs with --json (before or after ID)
+    const showSingle = await run(["draft", "show", singleDashId, "--json"], sandbox, baseOpts);
+    expect(showSingle.code).toBe(EXIT_OK);
+    expect(JSON.parse(showSingle.stdout)).toMatchObject({ draft: { id: singleDashId }, title: "Single dash title" });
+
+    const showDouble = await run(["draft", "show", "--json", doubleDashId], sandbox, baseOpts);
+    expect(showDouble.code).toBe(EXIT_OK);
+    expect(JSON.parse(showDouble.stdout)).toMatchObject({ draft: { id: doubleDashId }, title: "Double dash title" });
+
+    // Dash draft ID whose second char matches short flag `-c`, alongside real `-c team`
+    const showShortClash = await run(["draft", "show", "-c", "team", shortClashId, "--json"], sandbox, baseOpts);
+    expect(showShortClash.code).toBe(EXIT_OK);
+    expect(JSON.parse(showShortClash.stdout)).toMatchObject({ draft: { id: shortClashId }, title: "Short clash title" });
+
+    // `--help` still works alongside leading-dash draft IDs
+    const helpSingle = await run(["draft", "show", singleDashId, "--help"], sandbox);
+    expect(helpSingle.code).toBe(EXIT_OK);
+    expect(helpSingle.stdout).toContain("Usage: soltask [global options] draft show <DRAFT_ID>");
+
+    const helpDouble = await run(["draft", "show", doubleDashId, "--help"], sandbox);
+    expect(helpDouble.code).toBe(EXIT_OK);
+    expect(helpDouble.stdout).toContain("Usage: soltask [global options] draft show <DRAFT_ID>");
+
+    // Other positional draft subcommands (update, delete, retry) accept leading-dash IDs and inline `--opt=val`
+    const upd = await run(
+      ["draft", "update", singleDashId, `--title=${doubleDashId}`, "--dry-run", "--json"],
+      sandbox,
+      baseOpts,
+    );
+    expect(upd.code).toBe(EXIT_OK);
+    expect(JSON.parse(upd.stdout)).toMatchObject({ ok: true, id: singleDashId, title: doubleDashId });
+
+    const del = await run(["draft", "delete", singleDashId, "--dry-run", "--json"], sandbox, baseOpts);
+    expect(del.code).toBe(EXIT_OK);
+    expect(JSON.parse(del.stdout)).toMatchObject({ ok: true, id: singleDashId });
+
+    const retry = await run(["draft", "retry", doubleDashId, "--dry-run", "--json"], sandbox, baseOpts);
+    expect(retry.code).toBe(EXIT_OK);
+    expect(JSON.parse(retry.stdout)).toMatchObject({ ok: true, draft_id: doubleDashId });
+
+    // Unknown options remain strictly rejected even when paired with a leading-dash draft ID
+    const unknownOpt = await run(["draft", "show", singleDashId, "--bogus"], sandbox, baseOpts);
+    expect(unknownOpt.code).toBe(EXIT_VALIDATION);
+    expect(unknownOpt.stderr).toContain("--help");
+
+    // String-taking option values are skipped (not stolen as a positional draft ID)
+    const stolenCheck = await run(["draft", "update", "--title", singleDashId, "real_draft_id_01"], sandbox, baseOpts);
+    expect(stolenCheck.code).toBe(EXIT_VALIDATION);
+    expect(stolenCheck.stderr).toContain("ambiguous");
+
+    // Scanning stops at `--` option terminator
+    const afterTerminator = await run(["draft", "show", "--", singleDashId, "--json"], sandbox, baseOpts);
+    expect(afterTerminator.code).toBe(EXIT_VALIDATION);
+    expect(afterTerminator.stderr).toContain("Usage:");
+  });
 });

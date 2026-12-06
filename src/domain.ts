@@ -379,9 +379,14 @@ export function splitDraftBody(text = ""): { title: string; body: string } {
   return { title, body: rest.join("\n").trim() };
 }
 
-/** Generates a 16-character base64url draft ID matching `/^[\w-]{16}$/`. */
+/** Generates a 16-character base64url draft ID matching `/^[\w-]{16}$/` that never starts with `-`. */
 export function generateDraftId(): string {
-  return randomBytes(12).toString("base64url");
+  for (;;) {
+    const id = randomBytes(12).toString("base64url");
+    if (!id.startsWith("-")) {
+      return id;
+    }
+  }
 }
 
 const HEX64 = /^[0-9a-f]{64}$/i;

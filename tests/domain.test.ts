@@ -228,8 +228,11 @@ describe("domain constants and pure helpers", () => {
     expect(splitDraftBody("Title line\r\n\r\nBody paragraph  \n")).toEqual({ title: "Title line", body: "Body paragraph" });
     expect(splitDraftBody("")).toEqual({ title: "", body: "" });
 
-    const id = generateDraftId();
-    expect(id).toMatch(/^[\w-]{16}$/);
+    for (let i = 0; i < 2000; i += 1) {
+      const id = generateDraftId();
+      expect(id).toMatch(/^[\w-]{16}$/);
+      expect(id.startsWith("-")).toBe(false);
+    }
   });
 });
 

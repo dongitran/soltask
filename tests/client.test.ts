@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiClient,
   MAX_SSE_EVENT_BYTES,
@@ -494,6 +494,61 @@ describe("ApiClient against fake server", () => {
     expect(performance.now() - slowStart).toBeLessThan(400);
     expect(slowRes.timedOut).toBe(true);
     expect(slowRes.allLive).toBe(false);
+
+    // Sub-millisecond timer skew: poll.budget aborting before performance.now() reaches deadline still reports timedOut=true
+    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const earlyBudgetAc = new AbortController();
+    let skewCalls = 0;
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      if (skewCalls === 1 && ms <= 5_000) {
+        return earlyBudgetAc.signal;
+      }
+      return originalTimeout(ms);
+    });
+    try {
+      const skewClient = new ApiClient(fake.url, session, {
+        timeoutMs: 30_000,
+        sleepFn: async () => undefined,
+        fetchFn: async (_input, init) => {
+          skewCalls += 1;
+          if (skewCalls === 1) {
+            return new Response(
+              JSON.stringify([{ id: "team", relay: "wss://example.com", status: "connecting", lagSeconds: 0, channels: [] }]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+            queueMicrotask(() => earlyBudgetAc.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
+          });
+        },
+      });
+      const skewRes = await skewClient.waitUntilLive(["team"], 5_000);
+      expect(skewRes.timedOut).toBe(true);
+      expect(skewRes.allLive).toBe(false);
+      expect(skewRes.statuses).toEqual({ team: "connecting" });
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    // External caller abort while catching up stops early with timedOut=false
+    const callerAc = new AbortController();
+    const abortClient = new ApiClient(fake.url, session, {
+      sleepFn: async (_ms, sig) => {
+        callerAc.abort();
+        if (sig?.aborted === true) {
+          throw new Error("aborted");
+        }
+      },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify([{ id: "team", relay: "wss://example.com", status: "connecting", lagSeconds: 0, channels: [] }]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const abortedRes = await abortClient.waitUntilLive(["team"], 5_000, callerAc.signal);
+    expect(abortedRes.timedOut).toBe(false);
+    expect(abortedRes.allLive).toBe(false);
 
     // Degraded returns immediately without failing
     fake.state.communityStatusQueue = [{ team: "degraded", ops: "live" }];

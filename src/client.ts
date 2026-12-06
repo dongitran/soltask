@@ -1042,10 +1042,15 @@ export class ApiClient {
     const stillCatchingUp = (list: readonly CommunityView[]): boolean =>
       list.some((item) => item.status === "connecting" || item.status === "closed");
 
+    let timedOutByBudget = false;
     let targets = select(latest);
     while (targets.length > 0 && stillCatchingUp(targets)) {
+      if (isAborted()) {
+        break;
+      }
       const remaining = deadline - performance.now();
-      if (remaining <= 0 || isAborted()) {
+      if (remaining <= 0) {
+        timedOutByBudget = true;
         break;
       }
       try {
@@ -1056,8 +1061,12 @@ export class ApiClient {
         }
         throw err;
       }
+      if (isAborted()) {
+        break;
+      }
       const pollRemaining = deadline - performance.now();
-      if (pollRemaining <= 0 || isAborted()) {
+      if (pollRemaining <= 0) {
+        timedOutByBudget = true;
         break;
       }
       const poll = createBudgetSignal(pollRemaining);
@@ -1065,6 +1074,7 @@ export class ApiClient {
         latest = await this.communities(poll.combined);
       } catch (err) {
         if (poll.budget.aborted && !isAborted()) {
+          timedOutByBudget = true;
           break;
         }
         throw err;
@@ -1080,7 +1090,10 @@ export class ApiClient {
       targets.length > 0 &&
       (wanted === null || targets.length === wanted.size) &&
       targets.every((item) => item.status === "live");
-    const timedOut = stillCatchingUp(targets) && performance.now() >= deadline;
+    const timedOut =
+      stillCatchingUp(targets) &&
+      !isAborted() &&
+      (timedOutByBudget || boundedMs === 0 || performance.now() >= deadline);
     return {
       communities: latest,
       statuses,

@@ -26,10 +26,9 @@ import { ENV_UPDATE_DEBUG, isTruthyFlag, type InstallLocation } from "../self-up
 import { errorMessage, oneLine } from "../util.js";
 import { PROGRAM, VERSION } from "../version.js";
 import {
-  ENV_SKILL_SYNC,
   ENV_SKILL_SYNC_DEBUG,
   isSudoRoot,
-  parseSkillSyncPolicy,
+  resolveSkillSyncEnvGate,
   resolveSkillSyncPolicy,
 } from "./policy.js";
 import {
@@ -112,19 +111,12 @@ export type CachedSkillSyncOutcome =
   | { readonly kind: "skipped"; readonly reason: string }
   | { readonly kind: "synced"; readonly report: SkillSyncReport };
 
-interface ResolvedSyncRuntime extends SkillSyncRuntime {
+interface ResolvedSyncRuntime extends Omit<SkillSyncRuntime, "notice" | "debug"> {
   readonly packageDirectory: string;
   readonly currentVersion: string;
   readonly emitNotice: (line: string) => void;
   readonly emitDebug: (line: string) => void;
 }
-
-const UPGRADE_SKIP_ENV: ReadonlyArray<readonly [string, string]> = [
-  ["CI", "running in CI"],
-  ["VITEST", "running under Vitest"],
-  ["JEST_WORKER_ID", "running under Jest"],
-  ["NODE_TEST_CONTEXT", "running under Node test runner"],
-];
 
 /** Resolves the package root containing `skills/soltask/SKILL.md` relative to this module. */
 export function defaultPackageDirectory(): string {
@@ -154,8 +146,6 @@ function buildRuntime(
     realpath: overrides.realpath,
     isWritable: overrides.isWritable,
     exists: overrides.exists,
-    notice: overrides.notice,
-    debug: overrides.debug,
     emitNotice: options.silentNotice === true ? () => undefined : (line: string) => rawNotice(oneLine(line)),
     emitDebug: debugEnabled ? (line: string) => rawDebug(oneLine(line)) : () => undefined,
   };
@@ -251,7 +241,18 @@ function makeTargetResult(target: SkillTarget, status: TargetSyncStatus, detail?
   };
 }
 
-function syncSingleTarget(source: BundledSkill, target: SkillTarget, dryRun: boolean): TargetSyncResult {
+function symlinkSkillsDirResult(target: SkillTarget): TargetSyncResult {
+  return target.explicit
+    ? makeTargetResult(target, "error", "refusing symlinked target directory")
+    : makeTargetResult(target, "skipped-symlink", "skills directory is a symbolic link");
+}
+
+function syncSingleTarget(
+  source: BundledSkill,
+  target: SkillTarget,
+  dryRun: boolean,
+  mkdirFn: typeof mkdirSync = mkdirSync,
+): TargetSyncResult {
   try {
     if (!target.explicit) {
       const rootSt = tryLstat(target.detectionRoot);
@@ -262,9 +263,7 @@ function syncSingleTarget(source: BundledSkill, target: SkillTarget, dryRun: boo
 
     const skillsSt = tryLstat(target.skillsDir);
     if (skillsSt?.isSymbolicLink() === true) {
-      return target.explicit
-        ? makeTargetResult(target, "error", "refusing symlinked target directory")
-        : makeTargetResult(target, "skipped-symlink", "skills directory is a symbolic link");
+      return symlinkSkillsDirResult(target);
     }
     if (skillsSt !== undefined && !skillsSt.isDirectory()) {
       return makeTargetResult(target, "error", "skills path exists and is not a directory");
@@ -299,17 +298,23 @@ function syncSingleTarget(source: BundledSkill, target: SkillTarget, dryRun: boo
     }
 
     if (skillsSt === undefined) {
-      mkdirSync(target.skillsDir, { recursive: true, mode: 0o755 });
-      if (tryLstat(target.skillsDir)?.isSymbolicLink() === true) {
-        return target.explicit
-          ? makeTargetResult(target, "error", "refusing symlinked target directory")
-          : makeTargetResult(target, "skipped-symlink", "skills directory is a symbolic link");
+      mkdirFn(target.skillsDir, { recursive: true, mode: 0o755 });
+      const afterSkills = tryLstat(target.skillsDir);
+      if (afterSkills?.isSymbolicLink() === true) {
+        return symlinkSkillsDirResult(target);
+      }
+      if (!afterSkills?.isDirectory()) {
+        return makeTargetResult(target, "error", "skills path exists and is not a directory");
       }
     }
     if (subSt === undefined) {
-      mkdirSync(skillSubdir, { mode: 0o755 });
-      if (tryLstat(skillSubdir)?.isSymbolicLink() === true) {
+      mkdirFn(skillSubdir, { recursive: true, mode: 0o755 });
+      const afterSub = tryLstat(skillSubdir);
+      if (afterSub?.isSymbolicLink() === true) {
         return makeTargetResult(target, "skipped-symlink", "skill directory is a symbolic link");
+      }
+      if (!afterSub?.isDirectory()) {
+        return makeTargetResult(target, "error", "skill path exists and is not a directory");
       }
     }
 
@@ -334,9 +339,11 @@ export function syncSkillToTargets(
     readonly version: string;
     readonly mode: "auto" | "explicit";
     readonly statePath?: string;
+    readonly mkdirSync?: typeof mkdirSync;
   },
 ): SkillSyncReport {
-  const results = targets.map((target) => syncSingleTarget(source, target, options.dryRun));
+  const mkdirFn = options.mkdirSync ?? mkdirSync;
+  const results = targets.map((target) => syncSingleTarget(source, target, options.dryRun, mkdirFn));
   let created = 0;
   let updated = 0;
   let unchanged = 0;
@@ -466,6 +473,49 @@ export function runExplicitSkillSync(
   return report;
 }
 
+function skipSync(reason: string, emitDebug: (line: string) => void): CachedSkillSyncOutcome {
+  emitDebug(reason);
+  return { kind: "skipped", reason };
+}
+
+function readBundledSkillSafe(
+  packageDirectory: string,
+  emitDebug: (line: string) => void,
+): { readonly ok: true; readonly source: BundledSkill } | { readonly ok: false; readonly outcome: CachedSkillSyncOutcome } {
+  try {
+    return { ok: true, source: readBundledSkill(packageDirectory) };
+  } catch (err) {
+    return { ok: false, outcome: skipSync(`bundled skill unavailable: ${oneLine(errorMessage(err))}`, emitDebug) };
+  }
+}
+
+function executeAutoSync(params: {
+  readonly rt: ResolvedSyncRuntime;
+  readonly source: BundledSkill;
+  readonly version: string;
+  readonly statePath: string;
+  readonly existingState: SkillSyncState | undefined;
+  readonly homeDirectory?: string;
+  readonly now: Date;
+}): SkillSyncReport {
+  const { rt, source, version, statePath, existingState, now } = params;
+  const targets = detectInstalledSkillTargets({
+    env: rt.env,
+    platform: rt.platform,
+    homeDirectory: params.homeDirectory ?? rt.homeDirectory,
+    realpath: rt.realpath,
+  });
+  const report = syncSkillToTargets(source, targets, {
+    dryRun: false,
+    version,
+    mode: "auto",
+    statePath,
+  });
+  persistStateForReport(statePath, report, existingState, now, rt.emitDebug);
+  emitWrittenNotice(report, rt.emitNotice);
+  return report;
+}
+
 /** Layer 3 entrypoint: fast cached pre-command synchronization (fail-open, zero stdout). */
 export function runCachedSkillSync(
   options: { readonly configPath: string; readonly cwd?: string; readonly commandPath?: string; readonly dryRun?: boolean },
@@ -492,48 +542,33 @@ export function runCachedSkillSync(
       geteuid: rt.geteuid,
     });
     if (decision.policy === "off") {
-      rt.emitDebug(decision.reason);
-      return { kind: "skipped", reason: decision.reason };
+      return skipSync(decision.reason, rt.emitDebug);
     }
 
     const pkgDir = overrides.packageDirectory ?? location.packageDirectory ?? rt.packageDirectory;
-    let source: BundledSkill;
-    try {
-      source = readBundledSkill(pkgDir);
-    } catch (err) {
-      const reason = `bundled skill unavailable: ${oneLine(errorMessage(err))}`;
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+    const loaded = readBundledSkillSafe(pkgDir, rt.emitDebug);
+    if (!loaded.ok) {
+      return loaded.outcome;
     }
 
     const statePath = skillSyncStatePath(options.configPath, options.cwd);
     const existingState = readSkillSyncState(statePath);
-    if (isSkillSyncStateFresh(existingState, rt.currentVersion, source.sha256)) {
-      const reason = "skill sync cache is fresh";
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+    if (isSkillSyncStateFresh(existingState, rt.currentVersion, loaded.source.sha256)) {
+      return skipSync("skill sync cache is fresh", rt.emitDebug);
     }
     const now = rt.now();
     if (isInFailureBackoff(existingState, now.getTime())) {
-      const reason = "skill sync in failure backoff";
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+      return skipSync("skill sync in failure backoff", rt.emitDebug);
     }
 
-    const targets = detectInstalledSkillTargets({
-      env: rt.env,
-      platform: rt.platform,
-      homeDirectory: rt.homeDirectory,
-      realpath: rt.realpath,
-    });
-    const report = syncSkillToTargets(source, targets, {
-      dryRun: false,
+    const report = executeAutoSync({
+      rt,
+      source: loaded.source,
       version: rt.currentVersion,
-      mode: "auto",
       statePath,
+      existingState,
+      now,
     });
-    persistStateForReport(statePath, report, existingState, now, rt.emitDebug);
-    emitWrittenNotice(report, rt.emitNotice);
     return { kind: "synced", report };
   } catch (err) {
     const reason = oneLine(errorMessage(err));
@@ -550,54 +585,27 @@ export function syncSkillAfterUpgrade(
   const rt = buildRuntime(overrides, { includeUpdateDebug: true });
   try {
     if (isSudoRoot(rt.env, rt.platform, rt.geteuid)) {
-      const reason = "running as root under sudo";
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+      return skipSync("running as root under sudo", rt.emitDebug);
     }
-    const explicit = parseSkillSyncPolicy(rt.env[ENV_SKILL_SYNC]);
-    if (explicit === "off") {
-      const reason = `${ENV_SKILL_SYNC} is off`;
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
-    }
-    if (explicit === undefined) {
-      if (rt.env["NODE_ENV"]?.trim().toLowerCase() === "test") {
-        const reason = "NODE_ENV is test";
-        rt.emitDebug(reason);
-        return { kind: "skipped", reason };
-      }
-      const skip = UPGRADE_SKIP_ENV.find(([key]) => isTruthyFlag(rt.env[key]));
-      if (skip !== undefined) {
-        rt.emitDebug(skip[1]);
-        return { kind: "skipped", reason: skip[1] };
-      }
+    const { blocked } = resolveSkillSyncEnvGate(rt.env);
+    if (blocked !== undefined) {
+      return skipSync(blocked.reason, rt.emitDebug);
     }
 
-    let source: BundledSkill;
-    try {
-      source = readBundledSkill(options.packageDirectory);
-    } catch (err) {
-      const reason = `bundled skill unavailable: ${oneLine(errorMessage(err))}`;
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+    const loaded = readBundledSkillSafe(options.packageDirectory, rt.emitDebug);
+    if (!loaded.ok) {
+      return loaded.outcome;
     }
 
     const statePath = skillSyncStatePath(options.configPath, options.cwd);
-    const existingState = readSkillSyncState(statePath);
-    const targets = detectInstalledSkillTargets({
-      env: rt.env,
-      platform: rt.platform,
-      homeDirectory: rt.homeDirectory,
-      realpath: rt.realpath,
-    });
-    const report = syncSkillToTargets(source, targets, {
-      dryRun: false,
+    const report = executeAutoSync({
+      rt,
+      source: loaded.source,
       version: options.targetVersion,
-      mode: "auto",
       statePath,
+      existingState: readSkillSyncState(statePath),
+      now: rt.now(),
     });
-    persistStateForReport(statePath, report, existingState, rt.now(), rt.emitDebug);
-    emitWrittenNotice(report, rt.emitNotice);
     return { kind: "synced", report };
   } catch (err) {
     const reason = oneLine(errorMessage(err));
@@ -621,27 +629,26 @@ export function isGlobalPostinstall(
   },
 ): boolean {
   const pathMod = options.platform === "win32" ? win32 : posix;
-  const existsFn = options.exists ?? existsSync;
-  const realpathFn = options.realpath ?? realpathSync;
-
   const location = detectInstallLocation({
     binPath: pathMod.join(packageDirectory, "dist", "index.js"),
     packageName: PROGRAM,
     env: options.env,
     platform: options.platform,
-    realpath: realpathFn,
-    exists: existsFn,
+    realpath: options.realpath,
+    exists: options.exists,
   });
   if (isUpgradableKind(location.kind)) {
     return true;
   }
 
+  const existsFn = options.exists ?? existsSync;
   if (
     options.platform === "win32" &&
     isNpmConfigGlobalTrue(options.env) &&
     location.kind === "local" &&
     !existsFn(pathMod.join(packageDirectory, ".git"))
   ) {
+    const realpathFn = options.realpath ?? realpathSync;
     let resolvedPkg = packageDirectory;
     try {
       resolvedPkg = realpathFn(packageDirectory);
@@ -672,9 +679,7 @@ export function runPostinstallSync(overrides: Partial<SkillSyncRuntime> = {}): C
         exists: rt.exists,
       })
     ) {
-      const reason = "not a global package install";
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+      return skipSync("not a global package install", rt.emitDebug);
     }
 
     const globalLocation: InstallLocation = {
@@ -691,36 +696,25 @@ export function runPostinstallSync(overrides: Partial<SkillSyncRuntime> = {}): C
       geteuid: rt.geteuid,
     });
     if (decision.policy === "off") {
-      rt.emitDebug(decision.reason);
-      return { kind: "skipped", reason: decision.reason };
+      return skipSync(decision.reason, rt.emitDebug);
     }
 
-    let source: BundledSkill;
-    try {
-      source = readBundledSkill(rt.packageDirectory);
-    } catch (err) {
-      const reason = `bundled skill unavailable: ${oneLine(errorMessage(err))}`;
-      rt.emitDebug(reason);
-      return { kind: "skipped", reason };
+    const loaded = readBundledSkillSafe(rt.packageDirectory, rt.emitDebug);
+    if (!loaded.ok) {
+      return loaded.outcome;
     }
 
     const home = resolveUserHome(rt.env, rt.platform, rt.homeDirectory);
-    const configPath = resolveConfigPath(undefined, { env: rt.env, platform: rt.platform, home });
-    const statePath = skillSyncStatePath(configPath);
-    const existingState = readSkillSyncState(statePath);
-    const targets = detectInstalledSkillTargets({
-      env: rt.env,
-      platform: rt.platform,
-      homeDirectory: home,
-      realpath: rt.realpath,
-    });
-    const report = syncSkillToTargets(source, targets, {
-      dryRun: false,
+    const statePath = skillSyncStatePath(resolveConfigPath(undefined, { env: rt.env, platform: rt.platform, home }));
+    const report = executeAutoSync({
+      rt,
+      source: loaded.source,
       version: rt.currentVersion,
-      mode: "auto",
       statePath,
+      existingState: readSkillSyncState(statePath),
+      homeDirectory: home,
+      now: rt.now(),
     });
-    persistStateForReport(statePath, report, existingState, rt.now(), rt.emitDebug);
     rt.emitDebug(
       `postinstall synced detected=${report.summary.detected} created=${report.summary.created} updated=${report.summary.updated} unchanged=${report.summary.unchanged} errors=${report.summary.errors}`,
     );

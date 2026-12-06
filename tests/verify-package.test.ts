@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -385,6 +385,17 @@ describe("extractModuleSpecifiers and findPostinstallProblems", () => {
     expect(findPostinstallProblems(brokenPkg)).toEqual([
       'postinstall graph (dist/postinstall.js) references missing relative module: "./missing.js"',
       'postinstall graph (dist/postinstall.js) imports outside dist/: "../package.json"',
+    ]);
+
+    // Symlinked relative module inside dist/ is rejected via lstatSync
+    const symPkg = mkPkg();
+    const externalJs = join(mkPkg(), "external.js");
+    writeFileSync(externalJs, "export const x = 1;\n");
+    mkdirSync(join(symPkg, "dist", "skills"), { recursive: true });
+    writeFileSync(join(symPkg, "dist", "postinstall.js"), 'import "./skills/sync.js";\n');
+    symlinkSync(externalJs, join(symPkg, "dist", "skills", "sync.js"));
+    expect(findPostinstallProblems(symPkg)).toEqual([
+      'postinstall graph (dist/postinstall.js) imports symlinked module: "./skills/sync.js"',
     ]);
   });
 });

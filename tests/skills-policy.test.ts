@@ -31,7 +31,7 @@ describe("parseSkillSyncPolicy and constants", () => {
     for (const offVal of ["off", "0", "false", "no", "never", "disabled", " OFF ", "Disabled"]) {
       expect(parseSkillSyncPolicy(offVal), offVal).toBe("off");
     }
-    for (const unknown of [undefined, "", "   ", "notify", "maybe"]) {
+    for (const unknown of [undefined, "", "   ", "notify", "maybe", "constructor", "__proto__", "toString"]) {
       expect(parseSkillSyncPolicy(unknown), String(unknown)).toBeUndefined();
     }
   });

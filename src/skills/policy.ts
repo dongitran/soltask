@@ -75,6 +75,27 @@ export function isSudoRoot(
   return nonEmptyString(env["SUDO_UID"]) !== undefined || nonEmptyString(env["SUDO_USER"]) !== undefined;
 }
 
+/** Evaluates `SOLTASK_SKILL_SYNC` and automatic CI/test environment skip gates. */
+export function resolveSkillSyncEnvGate(env: NodeJS.ProcessEnv): {
+  readonly blocked?: SkillSyncPolicyDecision;
+  readonly explicit: SkillSyncPolicyMode | undefined;
+} {
+  const explicit = parseSkillSyncPolicy(env[ENV_SKILL_SYNC]);
+  if (explicit === "off") {
+    return { blocked: decide("off", `${ENV_SKILL_SYNC} is off`, true), explicit };
+  }
+  if (explicit === undefined) {
+    if (env["NODE_ENV"]?.trim().toLowerCase() === "test") {
+      return { blocked: decide("off", "NODE_ENV is test"), explicit };
+    }
+    const skip = AUTO_OFF_ENV.find(([key]) => isTruthyFlag(env[key]));
+    if (skip !== undefined) {
+      return { blocked: decide("off", skip[1]), explicit };
+    }
+  }
+  return { explicit };
+}
+
 /** Resolves whether automatic skill synchronization should run for this invocation. */
 export function resolveSkillSyncPolicy(input: ResolveSkillSyncPolicyInput): SkillSyncPolicyDecision {
   const { env, platform, location, commandPath, args, dryRun, geteuid } = input;
@@ -96,18 +117,9 @@ export function resolveSkillSyncPolicy(input: ResolveSkillSyncPolicyInput): Skil
     }
   }
 
-  const explicit = parseSkillSyncPolicy(env[ENV_SKILL_SYNC]);
-  if (explicit === "off") {
-    return decide("off", `${ENV_SKILL_SYNC} is off`, true);
-  }
-  if (explicit === undefined) {
-    if (env["NODE_ENV"]?.trim().toLowerCase() === "test") {
-      return decide("off", "NODE_ENV is test");
-    }
-    const skip = AUTO_OFF_ENV.find(([key]) => isTruthyFlag(env[key]));
-    if (skip !== undefined) {
-      return decide("off", skip[1]);
-    }
+  const { blocked, explicit } = resolveSkillSyncEnvGate(env);
+  if (blocked !== undefined) {
+    return blocked;
   }
 
   if (!isUpgradableKind(location.kind)) {

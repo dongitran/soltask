@@ -419,11 +419,19 @@ describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
     writeFileSync(join(repo, "src", "skills", "targets.ts"), `// ${trailer}\nexport const DIR = ".${toolWord}";\n`);
     expect(main(["--structural-only"], {}, repo)).toBe(1);
 
-    // Restore clean targets.ts, add AI tool name to sibling src/skills/sync.ts -> MUST fail (structural + denylist)
-    writeFileSync(join(repo, "src", "skills", "targets.ts"), `export const DIR = ".${toolWord}";\n`);
+    // Restore clean targets.ts, verify --staged allows targets.ts while rejecting sibling sync.ts
+    writeFileSync(join(repo, "src", "skills", "targets.ts"), `export const DIR = ".${toolWord}";\nexport const V = 2;\n`);
+    execFileSync("git", ["add", "src/skills/targets.ts"], { cwd: repo });
+    expect(main(["--staged", "--structural-only"], {}, repo)).toBe(0);
+    expect(main(["--staged"], { NEUTRALITY_DENYLIST: combinedDenylist }, repo)).toBe(0);
+
+    // Add AI tool name to sibling src/skills/sync.ts -> MUST fail in working tree AND --staged (structural + denylist)
     writeFileSync(join(repo, "src", "skills", "sync.ts"), `export const bad = ".${toolWord}";\n`);
     expect(main(["--structural-only"], {}, repo)).toBe(1);
     expect(main([], { NEUTRALITY_DENYLIST: `${toolWord}\n` }, repo)).toBe(1);
+    execFileSync("git", ["add", "src/skills/sync.ts"], { cwd: repo });
+    expect(main(["--staged", "--structural-only"], {}, repo)).toBe(1);
+    expect(main(["--staged"], { NEUTRALITY_DENYLIST: `${toolWord}\n` }, repo)).toBe(1);
 
     // Identical blob copied outside registry in git history MUST NOT inherit the registry exemption
     writeFileSync(join(repo, "src", "skills", "sync.ts"), `export const DIR = ".${toolWord}";\n`);
@@ -480,5 +488,5 @@ describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
 
     expect(logSpy).toHaveBeenCalled();
     expect(errSpy).toHaveBeenCalled();
-  });
+  }, 60_000);
 });

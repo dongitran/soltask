@@ -12,8 +12,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveConfigPath } from "../src/config.js";
 import { CliError, EXIT_RUNTIME } from "../src/errors.js";
 import { ENV_UPDATE_DEBUG } from "../src/self-update/policy.js";
 import { ENV_SKILL_SYNC, ENV_SKILL_SYNC_DEBUG } from "../src/skills/policy.js";
@@ -57,10 +58,15 @@ function makeFakePackage(content: string | Buffer = "# soltask skill\n", version
 
 function makeGlobalNpmPackage(content = "# soltask global skill\n", version = "0.3.3"): { prefix: string; pkgDir: string; binPath: string } {
   const prefix = tempDir();
-  const pkgDir = join(prefix, "lib", "node_modules", "soltask");
+  const isWin = process.platform === "win32";
+  const pkgDir = isWin ? join(prefix, "node_modules", "soltask") : join(prefix, "lib", "node_modules", "soltask");
   mkdirSync(join(pkgDir, "dist"), { recursive: true });
   mkdirSync(join(pkgDir, "skills", SKILL_DIR_NAME), { recursive: true });
-  mkdirSync(join(prefix, "bin"), { recursive: true });
+  if (isWin) {
+    writeFileSync(join(prefix, "soltask.cmd"), "@echo off\r\n");
+  } else {
+    mkdirSync(join(prefix, "bin"), { recursive: true });
+  }
   writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "soltask", version }));
   const binPath = join(pkgDir, "dist", "index.js");
   writeFileSync(binPath, "#!/usr/bin/env node\n");
@@ -136,7 +142,7 @@ describe("syncSkillToTargets", () => {
     const sourceV1 = readBundledSkill(pkg);
     const home = tempDir();
     mkdirSync(join(home, ".agents"), { recursive: true });
-    const targets = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const targets = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     expect(targets).toHaveLength(1);
 
     // Dry-run reports created without creating skills directory or file
@@ -209,7 +215,7 @@ describe("syncSkillToTargets", () => {
     // Target 4: clean real target
     mkdirSync(join(home, ".cursor"), { recursive: true });
 
-    const targets = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const targets = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     expect(targets).toHaveLength(4);
 
     const report = syncSkillToTargets(source, targets, { dryRun: false, version: "0.3.3", mode: "auto" });
@@ -224,7 +230,7 @@ describe("syncSkillToTargets", () => {
 
     // Symlinks and external target remain completely untouched
     expect(lstatSync(join(home, ".agents", "skills")).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(join(home, DOT_CL, "skills", SKILL_DIR_NAME))).toBe(external);
+    expect(resolve(readlinkSync(join(home, DOT_CL, "skills", SKILL_DIR_NAME)))).toBe(resolve(external));
     expect(lstatSync(join(home, DOT_CX, "skills", SKILL_DIR_NAME, SKILL_FILE_NAME)).isSymbolicLink()).toBe(true);
     expect(readFileSync(externalFile, "utf8")).toBe("# user managed\n");
     expect(readFileSync(join(home, ".cursor", "skills", SKILL_DIR_NAME, SKILL_FILE_NAME), "utf8")).toBe("# synced skill\n");
@@ -235,7 +241,7 @@ describe("syncSkillToTargets", () => {
     const explicitTargets = resolveExplicitSkillTargets([symExplicit], {
       cwd: home,
       env: {},
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
     });
     const explicitReport = syncSkillToTargets(source, explicitTargets, { dryRun: false, version: "0.3.3", mode: "explicit" });
@@ -272,7 +278,7 @@ describe("syncSkillToTargets", () => {
     // Target 5: healthy sibling
     mkdirSync(join(home, ".cursor"), { recursive: true });
 
-    const targets = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const targets = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     const report = syncSkillToTargets(source, targets, { dryRun: false, version: "0.3.3", mode: "auto" });
     expect(report.summary.errors).toBe(canTestEacces ? 4 : 3);
     expect(report.summary.created).toBe(canTestEacces ? 1 : 2);
@@ -297,6 +303,58 @@ describe("syncSkillToTargets", () => {
     expect(syntheticReport.summary.errors).toBe(1);
     expect(syntheticReport.targets[0]?.status).toBe("error");
   });
+
+  it("survives concurrent first-sync mkdirSync EEXIST races and catches post-mkdir symlink or file swaps", () => {
+    const pkg = makeFakePackage("# race skill\n");
+    const source = readBundledSkill(pkg);
+    const home = tempDir();
+    mkdirSync(join(home, ".agents", "skills"), { recursive: true });
+    const targets = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
+    const skillSubdir = join(home, ".agents", "skills", SKILL_DIR_NAME);
+
+    // Racing process creates skillSubdir right before mkdirSync runs -> must succeed without EEXIST error
+    const raceCreated = syncSkillToTargets(source, targets, {
+      dryRun: false,
+      version: "0.3.3",
+      mode: "auto",
+      mkdirSync: (dirPath, opts) => {
+        if (String(dirPath) === skillSubdir) {
+          mkdirSync(skillSubdir, { recursive: true, mode: 0o755 });
+        }
+        return mkdirSync(dirPath, opts);
+      },
+    });
+    expect(raceCreated.summary).toEqual({
+      detected: 1,
+      created: 1,
+      updated: 0,
+      unchanged: 0,
+      skippedSymlink: 0,
+      errors: 0,
+    });
+    expect(readFileSync(join(skillSubdir, SKILL_FILE_NAME), "utf8")).toBe("# race skill\n");
+
+    // Racing process swaps skillSubdir with a symlink right before mkdirSync -> must return skipped-symlink
+    const symHome = tempDir();
+    const external = tempDir();
+    mkdirSync(join(symHome, ".agents", "skills"), { recursive: true });
+    const symTargets = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: symHome });
+    const symSubdir = join(symHome, ".agents", "skills", SKILL_DIR_NAME);
+    const raceSymlink = syncSkillToTargets(source, symTargets, {
+      dryRun: false,
+      version: "0.3.3",
+      mode: "auto",
+      mkdirSync: (dirPath, opts) => {
+        if (String(dirPath) === symSubdir) {
+          symlinkSync(external, symSubdir);
+          return undefined;
+        }
+        return mkdirSync(dirPath, opts);
+      },
+    });
+    expect(raceSymlink.summary.skippedSymlink).toBe(1);
+    expect(existsSync(join(external, SKILL_FILE_NAME))).toBe(false);
+  });
 });
 
 describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", () => {
@@ -310,7 +368,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
     // Explicit --dir skips auto-detection and leaves statePath undefined
     const explicit = runExplicitSkillSync(
       { configPath: cfgPath, cwd: home, dirs: [customDir], dryRun: false },
-      { env: {}, platform: "linux", homeDirectory: home, packageDirectory: pkg, currentVersion: "0.3.3" },
+      { env: {}, platform: process.platform, homeDirectory: home, packageDirectory: pkg, currentVersion: "0.3.3" },
     );
     expect(explicit.mode).toBe("explicit");
     expect(explicit.statePath).toBeUndefined();
@@ -322,7 +380,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
     // Auto mode syncs detected targets and writes skill-sync.json
     const auto = runExplicitSkillSync(
       { configPath: cfgPath, cwd: home, dryRun: false },
-      { env: {}, platform: "linux", homeDirectory: home, packageDirectory: pkg, currentVersion: "0.3.3" },
+      { env: {}, platform: process.platform, homeDirectory: home, packageDirectory: pkg, currentVersion: "0.3.3" },
     );
     expect(auto.mode).toBe("auto");
     expect(auto.statePath).toBe(skillSyncStatePath(cfgPath));
@@ -352,7 +410,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: { [ENV_SKILL_SYNC_DEBUG]: "1" },
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         currentVersion: "0.3.3",
         now: () => now,
@@ -373,7 +431,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         currentVersion: "0.3.3",
         now: () => now,
@@ -392,7 +450,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         currentVersion: "0.3.3",
         now: () => now,
@@ -412,7 +470,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         currentVersion: "0.3.4",
         now: () => now,
@@ -436,7 +494,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         currentVersion: "0.3.5",
         now: () => new Date(now.getTime() + 60_000),
@@ -464,7 +522,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: errHome,
         currentVersion: "0.3.3",
         now: () => now,
@@ -487,7 +545,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: errHome,
         currentVersion: "0.3.3",
         now: () => new Date(now.getTime() + 60_000),
@@ -504,7 +562,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
         env: {},
         binPath,
         args: ["templates"],
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         currentVersion: "0.3.6",
         now: () => new Date(now.getTime() + 20 * 60_000),
@@ -526,7 +584,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
       { packageDirectory: newPkg, targetVersion: "0.3.4", configPath: cfgPath, cwd: home },
       {
         env: { [ENV_UPDATE_DEBUG]: "1" },
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
         now: () => new Date("2026-12-07T03:00:00Z"),
         geteuid: () => 1000,
@@ -543,14 +601,14 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
     expect(
       syncSkillAfterUpgrade(
         { packageDirectory: newPkg, targetVersion: "0.3.4", configPath: cfgPath, cwd: home },
-        { env: { [ENV_SKILL_SYNC]: "off" }, platform: "linux", homeDirectory: home, geteuid: () => 1000 },
+        { env: { [ENV_SKILL_SYNC]: "off" }, platform: process.platform, homeDirectory: home, geteuid: () => 1000 },
       ).kind,
     ).toBe("skipped");
 
     expect(
       syncSkillAfterUpgrade(
         { packageDirectory: newPkg, targetVersion: "0.3.4", configPath: cfgPath, cwd: home },
-        { env: { CI: "true" }, platform: "linux", homeDirectory: home, geteuid: () => 1000 },
+        { env: { CI: "true" }, platform: process.platform, homeDirectory: home, geteuid: () => 1000 },
       ).kind,
     ).toBe("skipped");
 
@@ -566,7 +624,7 @@ describe("runExplicitSkillSync, runCachedSkillSync, and syncSkillAfterUpgrade", 
     expect(
       syncSkillAfterUpgrade(
         { packageDirectory: noSkillPkg, targetVersion: "0.3.5", configPath: cfgPath, cwd: home },
-        { env: {}, platform: "linux", homeDirectory: home, geteuid: () => 1000 },
+        { env: {}, platform: process.platform, homeDirectory: home, geteuid: () => 1000 },
       ).kind,
     ).toBe("skipped");
   });
@@ -660,6 +718,13 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
         exists: (p) => p === "C:\\work\\proj\\node_modules\\soltask\\package.json" || p === "C:\\work\\proj\\package.json",
       }),
     ).toBe(false);
+
+    // Real filesystem: corrupt or non-soltask manifest must NOT be misclassified via accidental customExists=true
+    const corrupt = makeGlobalNpmPackage("# skill\n", "0.3.3");
+    writeFileSync(join(corrupt.pkgDir, "package.json"), "{corrupt-json");
+    expect(isGlobalPostinstall(corrupt.pkgDir, { env: {}, platform: process.platform })).toBe(false);
+    writeFileSync(join(corrupt.pkgDir, "package.json"), JSON.stringify({ name: "other-pkg", version: "1.0.0" }));
+    expect(isGlobalPostinstall(corrupt.pkgDir, { env: {}, platform: process.platform })).toBe(false);
   });
 
   it("runPostinstallSync syncs silently on global install, persists state, and skips local/CI/sudo/dry-run", () => {
@@ -672,7 +737,7 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
     // Skips in CI when SOLTASK_SKILL_SYNC is unset
     const ciSkipped = runPostinstallSync({
       env: { CI: "true", HOME: home },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
       packageDirectory: pkgDir,
       currentVersion: "0.3.3",
@@ -684,7 +749,7 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
     // Global install syncs silently (zero notices!) and writes skill-sync.json
     const synced = runPostinstallSync({
       env: { HOME: home, [ENV_SKILL_SYNC_DEBUG]: "1" },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
       packageDirectory: pkgDir,
       currentVersion: "0.3.3",
@@ -696,7 +761,9 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
     expect(notices).toEqual([]);
     expect(debugs.length).toBeGreaterThan(0);
     expect(readFileSync(join(home, ".agents", "skills", SKILL_DIR_NAME, SKILL_FILE_NAME), "utf8")).toBe("# postinstall skill\n");
-    const expectedStatePath = skillSyncStatePath(join(home, ".config", "soltask", "config.json"));
+    const expectedStatePath = skillSyncStatePath(
+      resolveConfigPath(undefined, { env: { HOME: home }, platform: process.platform, home }),
+    );
     expect(readSkillSyncState(expectedStatePath)?.syncedVersion).toBe("0.3.3");
 
     // Local project install skips completely
@@ -711,7 +778,7 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
 
     const localSkipped = runPostinstallSync({
       env: { HOME: home },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
       packageDirectory: localPkg,
       currentVersion: "0.3.3",
@@ -722,7 +789,7 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
     // Fails open even when an injected hook throws unexpectedly
     const failOpen = runPostinstallSync({
       env: { HOME: home },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
       packageDirectory: pkgDir,
       currentVersion: "0.3.3",

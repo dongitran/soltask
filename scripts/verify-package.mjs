@@ -4,7 +4,7 @@
  * anyone installs it.
  *
  *  - only package.json, README.md, LICENSE, skills/soltask/SKILL.md and compiled dist/ files are in the tarball;
- *  - the packed package.json has no runtime dependencies and no install-time scripts;
+ *  - the packed package.json has no runtime dependencies and only the allowed postinstall script;
  *  - the tarball and its unpacked size stay under budget;
  *  - installing the tarball into an empty project (scripts disabled) pulls in nothing but the package itself,
  *    and its `soltask` binary answers --version and --help.
@@ -20,7 +20,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -178,8 +178,14 @@ export function findPostinstallProblems(packageRoot) {
   const distRoot = resolve(packageRoot, "dist");
   const entryRel = "dist/postinstall.js";
   const entryAbs = resolve(packageRoot, entryRel);
-  if (!existsSync(entryAbs)) {
+  let entryStat;
+  try {
+    entryStat = lstatSync(entryAbs);
+  } catch {
     return [`missing postinstall entrypoint: ${entryRel}`];
+  }
+  if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
+    return [`postinstall entrypoint must be a regular file: ${entryRel}`];
   }
   const entrySource = readFileSync(entryAbs, "utf8");
   if (entrySource.trim() === "") {
@@ -202,11 +208,22 @@ export function findPostinstallProblems(packageRoot) {
       }
       const targetAbs = resolve(dirname(current), specifier);
       const relToDist = relative(distRoot, targetAbs);
-      if (relToDist === "" || relToDist.startsWith("..") || isAbsolute(relToDist)) {
+      if (relToDist === "" || relToDist === ".." || relToDist.startsWith(`..${sep}`) || isAbsolute(relToDist)) {
         problems.push(`postinstall graph (${relFromPkg}) imports outside dist/: ${JSON.stringify(specifier)}`);
         continue;
       }
-      if (!existsSync(targetAbs) || !statSync(targetAbs).isFile()) {
+      let targetStat;
+      try {
+        targetStat = lstatSync(targetAbs);
+      } catch {
+        problems.push(`postinstall graph (${relFromPkg}) references missing relative module: ${JSON.stringify(specifier)}`);
+        continue;
+      }
+      if (targetStat.isSymbolicLink()) {
+        problems.push(`postinstall graph (${relFromPkg}) imports symlinked module: ${JSON.stringify(specifier)}`);
+        continue;
+      }
+      if (!targetStat.isFile()) {
         problems.push(`postinstall graph (${relFromPkg}) references missing relative module: ${JSON.stringify(specifier)}`);
         continue;
       }

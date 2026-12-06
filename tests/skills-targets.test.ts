@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { expandHome } from "../src/config.js";
 import { CliError, EXIT_VALIDATION } from "../src/errors.js";
+import { tryLstat } from "../src/fsutil.js";
 import {
   SKILL_DIR_NAME,
   SKILL_FILE_NAME,
@@ -94,7 +95,7 @@ describe("resolveUserHome, expandHome, and isValidTargetPathInput", () => {
 describe("detectInstalledSkillTargets", () => {
   it("returns zero targets for an empty home directory without creating any folders", () => {
     const home = tempDir();
-    const detected = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const detected = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     expect(detected).toEqual([]);
   });
 
@@ -121,7 +122,7 @@ describe("detectInstalledSkillTargets", () => {
     }
     writeFileSync(join(home, DOT_GM, "settings.json"), "{}\n");
 
-    const detected = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const detected = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     expect(detected.map((t) => t.agent)).toEqual([
       ID_AGENTS,
       ID_CL,
@@ -152,7 +153,7 @@ describe("detectInstalledSkillTargets", () => {
     mkdirSync(join(home, DOT_GM, DIR_AG_CLI), { recursive: true });
     writeFileSync(join(home, DOT_GM, GM_DOC), "# instructions\n");
 
-    const detected = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const detected = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     expect(detected.map((t) => t.agent)).toEqual([ID_AG_CFG, ID_AG_CLI]);
     expect(detected.some((t) => t.agent === ID_GM)).toBe(false);
     expect(detected.some((t) => t.agent === ID_AG)).toBe(false);
@@ -163,7 +164,7 @@ describe("detectInstalledSkillTargets", () => {
       const home = tempDir();
       mkdirSync(join(home, DOT_GM), { recursive: true });
       writeFileSync(join(home, DOT_GM, marker), "{}\n");
-      const detected = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+      const detected = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
       expect(detected.map((t) => t.agent), marker).toEqual([ID_GM]);
     }
 
@@ -171,7 +172,7 @@ describe("detectInstalledSkillTargets", () => {
     const homeWithSkills = tempDir();
     mkdirSync(join(homeWithSkills, DOT_GM, "skills"), { recursive: true });
     expect(
-      detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: homeWithSkills }).map((t) => t.agent),
+      detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: homeWithSkills }).map((t) => t.agent),
     ).toEqual([ID_GM]);
 
     // Symlinked settings.json marker does NOT qualify
@@ -180,7 +181,7 @@ describe("detectInstalledSkillTargets", () => {
     const realFile = join(homeSymMarker, "real.json");
     writeFileSync(realFile, "{}\n");
     symlinkSync(realFile, join(homeSymMarker, DOT_GM, "settings.json"));
-    expect(detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: homeSymMarker })).toEqual([]);
+    expect(detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: homeSymMarker })).toEqual([]);
 
     // Env override appends the hidden subdir
     const homeEnv = tempDir();
@@ -189,7 +190,7 @@ describe("detectInstalledSkillTargets", () => {
     writeFileSync(join(customBase, DOT_GM, "settings.json"), "{}\n");
     const envDetected = detectInstalledSkillTargets({
       env: { [ENV_GM]: customBase },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: homeEnv,
     });
     expect(envDetected).toHaveLength(1);
@@ -200,10 +201,10 @@ describe("detectInstalledSkillTargets", () => {
   it("matches nested vendor dir and ignores extension-host dotdir", () => {
     const home = tempDir();
     mkdirSync(join(home, DOT_WS, "extensions"), { recursive: true });
-    expect(detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home })).toEqual([]);
+    expect(detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home })).toEqual([]);
 
     mkdirSync(join(home, ".codeium", DIR_WS), { recursive: true });
-    const detected = detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: home });
+    const detected = detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: home });
     expect(detected.map((t) => t.agent)).toEqual([ID_WS]);
     expect(detected[0]?.skillsDir).toBe(join(home, ".codeium", DIR_WS, "skills"));
   });
@@ -212,17 +213,27 @@ describe("detectInstalledSkillTargets", () => {
     const home = tempDir();
     const xdg = join(home, "xdg-cfg");
     const appData = join(home, "roaming");
+    mkdirSync(join(home, ".config", "opencode"), { recursive: true });
     mkdirSync(join(xdg, "opencode"), { recursive: true });
     mkdirSync(join(appData, "opencode"), { recursive: true });
 
-    // POSIX ignores APPDATA
+    // POSIX ignores APPDATA (uses default <home>/.config/opencode without passing host path through posix.isAbsolute)
     const posixTargets = detectInstalledSkillTargets({
-      env: { XDG_CONFIG_HOME: xdg, APPDATA: appData },
+      env: { APPDATA: appData },
       platform: "linux",
       homeDirectory: home,
     });
     expect(posixTargets).toHaveLength(1);
-    expect(posixTargets[0]?.detectionRoot).toBe(join(xdg, "opencode"));
+    expect(posixTargets[0]?.detectionRoot).toBe(join(home, ".config", "opencode"));
+
+    // Host platform honors XDG_CONFIG_HOME
+    const hostXdg = detectInstalledSkillTargets({
+      env: { XDG_CONFIG_HOME: xdg },
+      platform: process.platform,
+      homeDirectory: home,
+    });
+    expect(hostXdg).toHaveLength(1);
+    expect(hostXdg[0]?.detectionRoot).toBe(join(xdg, "opencode"));
 
     // win32 detects both when both distinct directories already exist
     const winBoth = detectInstalledSkillTargets({
@@ -259,7 +270,7 @@ describe("detectInstalledSkillTargets", () => {
         [ENV_CX]: j("~", "/alt-cx"),
         [ENV_CP]: customCp,
       },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
     });
     expect(withAbs.map((t) => [t.agent, t.detectionRoot])).toEqual([
@@ -293,7 +304,7 @@ describe("detectInstalledSkillTargets", () => {
     // Env override aliasing the universal .agents dir deduplicates into a single target with both agent IDs
     const detected = detectInstalledSkillTargets({
       env: { [ENV_CL]: agentsDir },
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
     });
     expect(detected).toHaveLength(1);
@@ -309,6 +320,15 @@ describe("detectInstalledSkillTargets", () => {
     const keyPosixA = canonicalTargetKey("/opt/AgentRoot", ["skills"], "linux", (p) => p);
     const keyPosixB = canonicalTargetKey("/opt/agentroot", ["skills"], "linux", (p) => p);
     expect(keyPosixA).not.toBe(keyPosixB);
+
+    // Root slash preservation and linear-time trailing-slash stripping (ReDoS guard)
+    expect(canonicalTargetKey("/", [], "linux", (p) => p)).toBe("/");
+    expect(canonicalTargetKey("///", [], "linux", (p) => p)).toBe("/");
+    const start = performance.now();
+    const adversarial = `${"/".repeat(80_000)}a`;
+    expect(canonicalTargetKey(adversarial, [], "linux", (p) => p)).toBe(adversarial);
+    expect(canonicalTargetKey(`/a${"/".repeat(80_000)}`, [], "linux", (p) => p)).toBe("/a");
+    expect(performance.now() - start).toBeLessThan(200);
   });
 });
 
@@ -322,7 +342,7 @@ describe("resolveExplicitSkillTargets", () => {
     const targets = resolveExplicitSkillTargets(["./my-skills", existingSub, j("~", "/custom-skills")], {
       cwd: work,
       env: {},
-      platform: "linux",
+      platform: process.platform,
       homeDirectory: home,
     });
     expect(targets).toHaveLength(2);
@@ -340,7 +360,7 @@ describe("resolveExplicitSkillTargets", () => {
     const blockingFile = join(work, "not-a-dir");
     writeFileSync(blockingFile, "file");
     try {
-      resolveExplicitSkillTargets([blockingFile], { cwd: work, env: {}, platform: "linux", homeDirectory: home });
+      resolveExplicitSkillTargets([blockingFile], { cwd: work, env: {}, platform: process.platform, homeDirectory: home });
       expect.unreachable("should reject existing file");
     } catch (err) {
       expect(err).toBeInstanceOf(CliError);
@@ -350,7 +370,7 @@ describe("resolveExplicitSkillTargets", () => {
     // Invalid paths throw EXIT_VALIDATION
     for (const bad of ["", "   ", "bad\0dir", "bad\ndir"]) {
       try {
-        resolveExplicitSkillTargets([bad], { cwd: work, env: {}, platform: "linux", homeDirectory: home });
+        resolveExplicitSkillTargets([bad], { cwd: work, env: {}, platform: process.platform, homeDirectory: home });
         expect.unreachable(`should reject ${JSON.stringify(bad)}`);
       } catch (err) {
         expect(err).toBeInstanceOf(CliError);
@@ -367,12 +387,13 @@ describe("resolveExplicitSkillTargets", () => {
       expect((err as CliError).exitCode).toBe(EXIT_VALIDATION);
     }
 
-    // Non-directory ancestor (ENOTDIR) rejected with EXIT_VALIDATION
+    // Non-directory ancestor rejected on POSIX (ENOTDIR) and Windows (ENOENT ancestor walk)
+    const nestedUnderFile = join(blockingFile, "nested");
     try {
-      resolveExplicitSkillTargets([join(blockingFile, "nested")], {
+      resolveExplicitSkillTargets([nestedUnderFile], {
         cwd: work,
         env: {},
-        platform: "linux",
+        platform: process.platform,
         homeDirectory: home,
       });
       expect.unreachable("should reject non-directory ancestor");
@@ -381,9 +402,25 @@ describe("resolveExplicitSkillTargets", () => {
       expect((err as CliError).exitCode).toBe(EXIT_VALIDATION);
     }
 
+    // Simulated Windows ENOENT (ERROR_PATH_NOT_FOUND -> undefined) on nested child still rejects non-directory ancestor
+    try {
+      resolveExplicitSkillTargets([nestedUnderFile], {
+        cwd: work,
+        env: {},
+        platform: process.platform,
+        homeDirectory: home,
+        lstat: (candidate) => (candidate === nestedUnderFile ? undefined : tryLstat(candidate)),
+      });
+      expect.unreachable("should reject non-directory ancestor via parent walk");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(EXIT_VALIDATION);
+      expect((err as CliError).message).toContain("non-directory ancestor");
+    }
+
     // Regular file at shared parent does not crash detection of nested roots
     const fileHome = tempDir();
     writeFileSync(join(fileHome, DOT_GM), "not-a-dir");
-    expect(detectInstalledSkillTargets({ env: {}, platform: "linux", homeDirectory: fileHome })).toEqual([]);
+    expect(detectInstalledSkillTargets({ env: {}, platform: process.platform, homeDirectory: fileHome })).toEqual([]);
   });
 });

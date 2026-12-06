@@ -1,6 +1,6 @@
-import { realpathSync } from "node:fs";
+import { realpathSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { expandHome } from "../config.js";
 import { CliError, EXIT_VALIDATION } from "../errors.js";
 import { isWindowsDevicePath, tryLstat } from "../fsutil.js";
@@ -50,6 +50,7 @@ export interface ResolveExplicitTargetsOptions {
   readonly platform: NodeJS.Platform;
   readonly homeDirectory?: string;
   readonly realpath?: (path: string) => string;
+  readonly lstat?: (path: string) => Stats | undefined;
 }
 
 export const SKILL_DIR_NAME = "soltask";
@@ -187,7 +188,11 @@ export function canonicalTargetKey(
   const base = resolveCanonicalBase(rootPath, platform, realpathFn);
   const joined = suffixSegments.length > 0 ? pathMod.join(base, ...suffixSegments) : base;
   const slashed = joined.replaceAll("\\", "/");
-  const trimmed = slashed.length > 1 ? slashed.replace(/\/+$/, "") : slashed;
+  let end = slashed.length;
+  while (end > 1 && slashed[end - 1] === "/") {
+    end -= 1;
+  }
+  const trimmed = slashed.slice(0, end);
   return platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
@@ -310,6 +315,7 @@ export function resolveExplicitSkillTargets(
 ): readonly SkillTarget[] {
   const home = resolveUserHome(options.env, options.platform, options.homeDirectory);
   const realpathFn = options.realpath ?? defaultRealpath;
+  const lstatFn = options.lstat ?? tryLstat;
   const seen = new Set<string>();
   const targets: SkillTarget[] = [];
 
@@ -322,9 +328,28 @@ export function resolveExplicitSkillTargets(
     const skillsDir = useWinPath ? win32.resolve(expanded) : resolve(options.cwd, expanded);
 
     try {
-      const st = tryLstat(skillsDir);
-      if (st !== undefined && !st.isDirectory() && !st.isSymbolicLink()) {
-        throw new CliError(`--dir path exists and is not a directory: ${skillsDir}`, { exitCode: EXIT_VALIDATION });
+      const st = lstatFn(skillsDir);
+      if (st !== undefined) {
+        if (!st.isDirectory() && !st.isSymbolicLink()) {
+          throw new CliError(`--dir path exists and is not a directory: ${skillsDir}`, { exitCode: EXIT_VALIDATION });
+        }
+      } else {
+        const parentOf = (p: string): string => (useWinPath ? win32.dirname(p) : dirname(p));
+        let cur = parentOf(skillsDir);
+        for (let depth = 0; depth < 64; depth += 1) {
+          const ancSt = lstatFn(cur);
+          if (ancSt !== undefined) {
+            if (!ancSt.isDirectory() && !ancSt.isSymbolicLink()) {
+              throw new CliError(`--dir path has a non-directory ancestor: ${skillsDir}`, { exitCode: EXIT_VALIDATION });
+            }
+            break;
+          }
+          const parent = parentOf(cur);
+          if (parent === cur) {
+            break;
+          }
+          cur = parent;
+        }
       }
     } catch (err) {
       if (err instanceof CliError) {

@@ -25,6 +25,10 @@ npm install -g soltask
 npx soltask --help
 ```
 
+### Bundled Agent Skill
+
+The published npm package ships a tool-agnostic CLI skill at [`skills/soltask/SKILL.md`](skills/soltask/SKILL.md) with operating rules, command references, exit codes, and JSON contracts for automated workflows.
+
 ### Build from source
 
 ```sh

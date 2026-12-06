@@ -25,6 +25,7 @@ const GOOD_FILES = [
   "dist/cli.js",
   "dist/commands/auth.js",
   "dist/commands/auth.d.ts",
+  "skills/soltask/SKILL.md",
 ];
 
 const pack = (
@@ -44,7 +45,7 @@ describe("findPackProblems", () => {
 
   it("states the limits and required paths it enforces", () => {
     expect(LIMITS).toEqual({ packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 });
-    expect(REQUIRED_PATHS).toEqual(["LICENSE", "README.md", "package.json", "dist/index.js"]);
+    expect(REQUIRED_PATHS).toEqual(["LICENSE", "README.md", "package.json", "dist/index.js", "skills/soltask/SKILL.md"]);
   });
 
   it.each([
@@ -63,12 +64,17 @@ describe("findPackProblems", () => {
     "dist/sub/.hidden/x.js",
     "dist/readme.txt",
     "CONTRIBUTING.md",
+    "skills/SKILL.md",
+    "skills/other/SKILL.md",
+    "skills/soltask/README.md",
+    "skills/soltask/extra.txt",
+    "skills/soltask/sub/SKILL.md",
   ])("flags %s as something that should not ship", (path) => {
     expect(findPackProblems(pack([...GOOD_FILES, path]))).toEqual([`unexpected file in the package: ${path}`]);
   });
 
-  it("allows nested compiled output and declaration files", () => {
-    for (const path of ["dist/a/b/c.js", "dist/a-b/c_d.d.ts", "dist/x.test.js"]) {
+  it("allows nested compiled output, declaration files, and the bundled skill", () => {
+    for (const path of ["dist/a/b/c.js", "dist/a-b/c_d.d.ts", "dist/x.test.js", "skills/soltask/SKILL.md"]) {
       expect(ALLOWED_PATHS.some((pattern) => pattern.test(path))).toBe(true);
     }
   });
@@ -79,7 +85,10 @@ describe("findPackProblems", () => {
       "missing from the package: LICENSE",
       "missing from the package: README.md",
       "missing from the package: dist/index.js",
+      "missing from the package: skills/soltask/SKILL.md",
     ]);
+    const withoutSkill = GOOD_FILES.filter((path) => path !== "skills/soltask/SKILL.md");
+    expect(findPackProblems(pack(withoutSkill))).toEqual(["missing from the package: skills/soltask/SKILL.md"]);
   });
 
   it("holds packed and unpacked size to their budgets", () => {
@@ -94,7 +103,7 @@ describe("findPackProblems", () => {
 
   it("reports several problems together", () => {
     const problems = findPackProblems(pack(["src/x.ts", "package.json"], { size: LIMITS.packedBytes + 5 }));
-    expect(problems).toHaveLength(5);
+    expect(problems).toHaveLength(6);
   });
 });
 
@@ -170,7 +179,7 @@ describe("this package's own manifest", () => {
     expect(manifest).not.toHaveProperty("optionalDependencies");
     expect(manifest).not.toHaveProperty("peerDependencies");
     expect(manifest).not.toHaveProperty("bundledDependencies");
-    expect(manifest["files"]).toEqual(["dist", "README.md", "LICENSE"]);
+    expect(manifest["files"]).toEqual(["dist", "skills", "README.md", "LICENSE"]);
     expect(manifest["type"]).toBe("module");
     expect(manifest["engines"]).toEqual({ node: ">=22" });
   });

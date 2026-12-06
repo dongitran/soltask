@@ -2,6 +2,8 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { GLOBAL_OPTIONS } from "../src/cli.js";
+import { buildRegistry } from "../src/commands/index.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (path: string): string => readFileSync(join(root, path), "utf8");
@@ -136,5 +138,67 @@ describe("documentation", () => {
     expect(text).toContain("Origin binding");
     expect(text).toContain("Zero `nsec` persistence");
     expect(text).toContain("No-redirect policy");
+  });
+
+  it("documents every top-level command and subcommand from buildRegistry() in README.md", () => {
+    const readme = read("README.md");
+    const registry = buildRegistry();
+    expect(registry.length).toBeGreaterThan(0);
+
+    for (const command of registry) {
+      const pattern = new RegExp(`(?:\`${command.name}\`|soltask ${command.name}\\b)`);
+      expect(readme, `README.md must document top-level command '${command.name}'`).toMatch(pattern);
+
+      if (command.subcommands !== undefined) {
+        expect(command.subcommands.length, `${command.name} subcommands`).toBeGreaterThan(0);
+        for (const sub of command.subcommands) {
+          expect(readme, `README.md must document subcommand '${command.name} ${sub.name}'`).toContain(
+            `${command.name} ${sub.name}`,
+          );
+        }
+      }
+    }
+
+    const draftCmd = registry.find((command) => command.name === "draft");
+    expect(draftCmd?.subcommands?.map((sub) => sub.name)).toEqual([
+      "list",
+      "show",
+      "create",
+      "update",
+      "delete",
+      "send",
+      "retry",
+    ]);
+  });
+
+  it("documents all exit codes, global options, credential env vars, and doc links in README.md", () => {
+    const readme = read("README.md");
+
+    for (const code of [0, 1, 2, 3, 4, 5]) {
+      expect(readme, `README.md must document exit code ${code}`).toContain(`| \`${code}\` |`);
+    }
+
+    for (const option of Object.keys(GLOBAL_OPTIONS)) {
+      expect(readme, `README.md must document global option --${option}`).toContain(`--${option}`);
+    }
+    expect(readme).toContain("--dry-run");
+    expect(readme).toContain("--wait-live");
+    expect(readme).toContain("--json");
+
+    for (const envVar of [
+      "SOLTASK_SERVER",
+      "SOLTASK_CONFIG",
+      "SOLTASK_COMMUNITY",
+      "SOLTASK_COOKIE",
+      "SOLTASK_UNLOCK_KEY",
+      "SOLTASK_TOKEN",
+      "SOLTASK_NSEC",
+      "SOLTASK_DEBUG",
+    ]) {
+      expect(readme, `README.md must document env var ${envVar}`).toContain(envVar);
+    }
+
+    expect(readme).toContain("CONTRIBUTING.md");
+    expect(readme).toContain("SECURITY.md");
   });
 });

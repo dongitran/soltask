@@ -82,7 +82,8 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
   const previous = nonEmptyString(cfg[key]) ?? null;
   const isServer = key === "server";
   const scopeChanged = isServer && previous !== null && !sameServerScope(previous, value);
-  const { config: stripped, removed: sessionCleared } = scopeChanged
+  const shouldClearSession = isServer && (previous === null || !sameServerScope(previous, value));
+  const { config: stripped, removed: sessionCleared } = shouldClearSession
     ? withoutSessionFields(cfg)
     : { config: { ...cfg }, removed: false };
   const communityCleared = scopeChanged && Object.hasOwn(stripped, "community");
@@ -109,8 +110,10 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
       emitJson(plan);
     } else {
       out(`Dry run: would set ${key}=${displayText(value)} in ${displayText(ctx.configPath)}.`);
-      if (sessionCleared && previous !== null) {
-        out(`Dry run: would clear saved session for ${displayText(previous)}; run '${PROGRAM} login' for ${displayText(value)}.`);
+      if (sessionCleared) {
+        out(
+          `Dry run: would clear saved session${previous === null ? "" : ` for ${displayText(previous)}`}; run '${PROGRAM} login' for ${displayText(value)}.`,
+        );
       }
       if (communityCleared) {
         out(
@@ -135,8 +138,10 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
     });
   } else {
     out(`Set ${key}=${displayText(value)} in ${displayText(ctx.configPath)}.`);
-    if (sessionCleared && previous !== null) {
-      out(`Cleared saved session for ${displayText(previous)}; run '${PROGRAM} login' for ${displayText(value)}.`);
+    if (sessionCleared) {
+      out(
+        `Cleared saved session${previous === null ? "" : ` for ${displayText(previous)}`}; run '${PROGRAM} login' for ${displayText(value)}.`,
+      );
     }
     if (communityCleared) {
       out(`Cleared saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`);

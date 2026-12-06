@@ -270,4 +270,47 @@ describe("config command (show, set, unset)", () => {
       community_cleared: false,
     });
   });
+
+  it("clears orphaned session keys on first config set server while preserving pre-set community", async () => {
+    sandbox.writeConfig({
+      community: "team",
+      cookie_name: "task_board_session",
+      cookie_value: "orphaned_sid",
+      unlock: "u".repeat(43),
+      token: "orphaned_token",
+      pubkey: TEST_PUBKEY,
+      saved_at: "2026-01-01T00:00:00Z",
+    });
+
+    // Dry-run JSON reports session_cleared without mutating config or clearing community
+    const dryJson = await run(["config", "set", "server", "https://board.example.com", "--dry-run", "--json"], sandbox);
+    expect(dryJson.code).toBe(EXIT_OK);
+    expect(JSON.parse(dryJson.stdout)).toMatchObject({
+      ok: true,
+      dry_run: true,
+      action: "config.set",
+      key: "server",
+      value: "https://board.example.com",
+      previous: null,
+      session_cleared: true,
+      community_cleared: false,
+    });
+    expect(sandbox.config()?.["cookie_value"]).toBe("orphaned_sid");
+
+    // Dry-run text reports clearing saved session without an undefined/null previous server
+    const dryText = await run(["config", "set", "server", "https://board.example.com", "--dry-run"], sandbox);
+    expect(dryText.code).toBe(EXIT_OK);
+    expect(dryText.stdout).toContain("Dry run: would clear saved session; run 'soltask login' for https://board.example.com.");
+    expect(dryText.stdout).not.toContain("would clear saved community");
+
+    // Live set strips all orphaned session keys and preserves pre-set community
+    const live = await run(["config", "set", "server", "https://board.example.com"], sandbox);
+    expect(live.code).toBe(EXIT_OK);
+    expect(live.stdout).toContain("Cleared saved session; run 'soltask login' for https://board.example.com.");
+    expect(live.stdout).not.toContain("Cleared saved community");
+    expect(sandbox.config()).toEqual({
+      server: "https://board.example.com",
+      community: "team",
+    });
+  });
 });

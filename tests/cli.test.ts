@@ -252,12 +252,17 @@ describe("cli argument parsing, help, version, and errors", () => {
     renew?.({ name: "task_board_session_80", value: "wrong_origin_sid" });
     expect(loadConfig(sandbox.configPath)["cookie_value"]).toBe("other_origin_sid");
 
-    // Persistence failure warning strips ANSI escape sequences from error message
+    // Persistence failure warning strips ANSI escape sequences from error message (cross-platform)
     const ansiWarn: string[] = [];
-    const badPath = `${sandbox.dir}/bad-\x1b[31mRED\x1b[0m`;
-    const failingRenew = createCookieRenewalHandler(badPath, serverUrl, configCookie);
-    // Point badPath at a directory so loadConfig throws with badPath in the error message
-    saveConfig(`${badPath}/inner.json`, { server: serverUrl });
+    saveConfig(sandbox.configPath, {
+      server: serverUrl,
+      cookie_name: "task_board_session_80",
+      cookie_value: "c1",
+      unlock: "u1",
+    });
+    const failingRenew = createCookieRenewalHandler(sandbox.configPath, serverUrl, configCookie, () => {
+      throw new Error("disk\x1b[31mRED\x1b[0m");
+    });
     withOutputSinks(
       { stdout: { write: () => undefined }, stderr: { write: (chunk) => ansiWarn.push(chunk) } },
       () => {
@@ -265,6 +270,7 @@ describe("cli argument parsing, help, version, and errors", () => {
       },
     );
     expect(ansiWarn.join("")).toContain("could not persist renewed session cookie");
+    expect(ansiWarn.join("")).toContain("disk");
     expect(ansiWarn.join("")).not.toContain("\x1b");
   });
 

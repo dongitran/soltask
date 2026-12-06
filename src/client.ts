@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { COOKIE_NAME_RE, isNonLoopbackHttp, isSafeHeaderValue, type SessionAuth } from "./config.js";
+import { COOKIE_NAME_RE, isNonLoopbackHttp, isSafeCookieValue, type SessionAuth } from "./config.js";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, exitCodeForStatus } from "./errors.js";
 import { errOut } from "./output.js";
 import type { CommunityView, LinkState, MeResponse, SignInResponse, StreamEvent } from "./types.js";
@@ -20,8 +20,17 @@ export const MAX_SSE_EVENT_BYTES = 1024 * 1024;
 const FORBIDDEN_REQUEST_HEADERS = /^(?:origin|sec-fetch-.*)$/i;
 const MIN_VERSION_HEADER = /^x-(?:[a-z0-9-]+-)?cli-min-version$/i;
 const RETRYABLE_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
+const PRE_EXECUTION_RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 503]);
+const SAFE_IDEMPOTENT_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "PUT", "DELETE"]);
 const KNOWN_SSE_EVENTS: ReadonlySet<string> = new Set(["task", "typing", "status"]);
 const TLS_ERROR_PATTERN = /(?:CERT_|ERR_TLS_|UNABLE_TO_VERIFY|SELF_SIGNED|DEPTH_ZERO|HOSTNAME_MISMATCH|ERR_SSL_)/i;
+
+function isIdempotentRequest(method: string, explicit?: boolean): boolean {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  return SAFE_IDEMPOTENT_METHODS.has(method.toUpperCase());
+}
 
 export interface ParsedCookie {
   name: string;
@@ -52,7 +61,9 @@ export interface RequestOptions {
   requireAuth?: boolean;
   /** HTTP statuses returned to the caller instead of raised as errors. */
   allowStatuses?: readonly number[];
-  /** Automatically retry HTTP 429 responses carrying a short Retry-After (default true). */
+  /** Marks a request (such as `POST /api/tasks` with `draftId`) as safe/idempotent for retries. */
+  idempotent?: boolean;
+  /** Automatically retry HTTP 429 responses carrying a short Retry-After (defaults to whether the request is idempotent). */
   retryRateLimit?: boolean;
   signal?: AbortSignal;
 }
@@ -146,21 +157,42 @@ function retryAfterFromBody(value: unknown): number | null {
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
-/** Splits a comma-joined `Set-Cookie` header value without breaking `Expires=Wed, 21 Oct ...` dates. */
+/** Splits a comma-joined `Set-Cookie` header value without breaking `Expires=Wed, 21 Oct ...` dates or cookie values containing `expires=`. */
 function splitCombinedSetCookie(combined: string): string[] {
   const parts: string[] = [];
   let start = 0;
+  let inAttributes = false;
+  let atAttrStart = false;
   let inExpires = false;
   for (let i = 0; i < combined.length; i += 1) {
-    if (combined.slice(i, i + 8).toLowerCase() === "expires=") {
-      inExpires = true;
-    } else if (combined[i] === ";") {
+    const ch = combined[i];
+    if (ch === ";") {
+      inAttributes = true;
+      atAttrStart = true;
       inExpires = false;
-    } else if (combined[i] === "," && !inExpires) {
+      continue;
+    }
+    if (inAttributes && atAttrStart) {
+      if (ch === " " || ch === "\t") {
+        continue;
+      }
+      if (combined.slice(i, i + 8).toLowerCase() === "expires=") {
+        inExpires = true;
+      }
+      atAttrStart = false;
+    }
+    if (ch === ",") {
+      if (inExpires) {
+        inExpires = false;
+        continue;
+      }
       const rest = combined.slice(i + 1).trimStart();
       if (/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+=/.test(rest)) {
         parts.push(combined.slice(start, i).trim());
         start = i + 1;
+        inAttributes = false;
+        atAttrStart = false;
+        inExpires = false;
       }
     }
   }
@@ -171,7 +203,7 @@ function splitCombinedSetCookie(combined: string): string[] {
   return parts;
 }
 
-function parseSingleSetCookie(header: string): ParsedCookie | null {
+function parseSingleSetCookie(header: string, referenceNowMs: number = Date.now()): ParsedCookie | null {
   const segments = header.split(";");
   const rawFirst = segments[0] ?? "";
   if (rawFirst === "" || !/^[\x20-\x7e]+$/.test(rawFirst)) {
@@ -187,26 +219,70 @@ function parseSingleSetCookie(header: string): ParsedCookie | null {
   if (!COOKIE_NAME_RE.test(name)) {
     return null;
   }
-  if (value !== "" && !isSafeHeaderValue(value)) {
+  let hasMaxAge = false;
+  let maxAgeCleared = false;
+  let expiresCleared = false;
+  for (const rawAttr of segments.slice(1)) {
+    const attr = rawAttr.trim();
+    const maxAgeMatch = /^max-age\s*=\s*(-?\d+)$/i.exec(attr);
+    if (maxAgeMatch !== null) {
+      hasMaxAge = true;
+      maxAgeCleared = Number(maxAgeMatch[1]) <= 0;
+      continue;
+    }
+    const expiresMatch = /^expires\s*=\s*(.+)$/i.exec(attr);
+    if (expiresMatch !== null) {
+      const parsedDate = Date.parse((expiresMatch[1] ?? "").trim());
+      if (Number.isFinite(parsedDate)) {
+        expiresCleared = parsedDate <= referenceNowMs;
+      }
+    }
+  }
+  const cleared = value === "" || (hasMaxAge ? maxAgeCleared : expiresCleared);
+  if (!cleared && !isSafeCookieValue(value)) {
     return null;
   }
-  const maxAgeZero = segments.slice(1).some((attr) => /^max-age\s*=\s*0$/i.test(attr.trim()));
-  return { name, value, cleared: value === "" || maxAgeZero };
+  return { name, value, cleared };
 }
 
 function isStringArray(value: Headers | readonly string[]): value is readonly string[] {
   return Array.isArray(value);
 }
 
+function findLastItem<T>(items: readonly T[], predicate: (item: T) => boolean): T | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item !== undefined && predicate(item)) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Extracts a `Set-Cookie` entry from `Headers` (via `getSetCookie()` when available) or raw header strings.
- * Prefers `preferredName`, then any `task_board_session*` cookie, then the first valid cookie.
+ * Follows RFC 6265 §5.3 last-wins semantics: prefers `preferredName`, then any `task_board_session*` cookie,
+ * then the last valid cookie when `preferredName` is omitted.
  */
-export function parseSetCookie(headers: Headers | readonly string[], preferredName?: string): ParsedCookie | null {
+export function parseSetCookie(
+  headers: Headers | readonly string[],
+  preferredName?: string,
+  referenceNowMs?: number,
+): ParsedCookie | null {
   let rawHeaders: string[];
+  let resolvedNowMs = referenceNowMs !== undefined && Number.isFinite(referenceNowMs) ? referenceNowMs : Date.now();
   if (isStringArray(headers)) {
     rawHeaders = [...headers];
   } else {
+    if (referenceNowMs === undefined) {
+      const dateHeader = headers.get("date");
+      if (dateHeader !== null) {
+        const parsedDate = Date.parse(dateHeader);
+        if (Number.isFinite(parsedDate)) {
+          resolvedNowMs = parsedDate;
+        }
+      }
+    }
     if (typeof headers.getSetCookie === "function") {
       rawHeaders = headers.getSetCookie();
     } else {
@@ -216,25 +292,23 @@ export function parseSetCookie(headers: Headers | readonly string[], preferredNa
   }
   const parsed: ParsedCookie[] = [];
   for (const raw of rawHeaders) {
-    for (const piece of splitCombinedSetCookie(raw)) {
-      const entry = parseSingleSetCookie(piece);
-      if (entry !== null) {
-        parsed.push(entry);
-      }
+    const entry = parseSingleSetCookie(raw, resolvedNowMs);
+    if (entry !== null) {
+      parsed.push(entry);
     }
   }
   if (parsed.length === 0) {
     return null;
   }
   if (preferredName !== undefined) {
-    const exact = parsed.find((cookie) => cookie.name === preferredName);
+    const exact = findLastItem(parsed, (cookie) => cookie.name === preferredName);
     if (exact !== undefined) {
       return exact;
     }
-    return parsed.find((cookie) => cookie.name.startsWith("task_board_session")) ?? null;
+    return findLastItem(parsed, (cookie) => cookie.name.startsWith("task_board_session")) ?? null;
   }
-  const sessionCookie = parsed.find((cookie) => cookie.name.startsWith("task_board_session"));
-  return sessionCookie ?? parsed[0] ?? null;
+  const sessionCookie = findLastItem(parsed, (cookie) => cookie.name.startsWith("task_board_session"));
+  return sessionCookie ?? parsed[parsed.length - 1] ?? null;
 }
 
 /** Redacts userinfo, query parameters, and fragments from a redirect Location before showing it to the user. */
@@ -564,6 +638,7 @@ export class ApiClient {
     url: string,
     headers: Record<string, string>,
     payload: Buffer | undefined,
+    idempotent: boolean,
     signal?: AbortSignal,
   ): Promise<RawResponse> {
     const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -616,7 +691,7 @@ export class ApiClient {
       }
       return { status: response.status, statusText: response.statusText, headers: responseHeaders, setCookie, bytes };
     } catch (err) {
-      throw this.mapTransportError(err, method, url, signal, timeout);
+      throw this.mapTransportError(err, method, url, signal, timeout, idempotent);
     }
   }
 
@@ -670,6 +745,7 @@ export class ApiClient {
     url: string,
     signal: AbortSignal | undefined,
     timeout?: AbortSignal,
+    idempotent = true,
   ): CliError {
     if (err instanceof CliError) {
       return err;
@@ -678,7 +754,10 @@ export class ApiClient {
       return new CliError(`${method} ${url} was aborted`, { exitCode: EXIT_RUNTIME });
     }
     if (timeout?.aborted === true || (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"))) {
-      return new CliError(`${method} ${url} timed out after ${this.timeoutMs} ms`, { exitCode: EXIT_RUNTIME, retryable: true });
+      return new CliError(`${method} ${url} timed out after ${this.timeoutMs} ms`, {
+        exitCode: EXIT_RUNTIME,
+        retryable: idempotent,
+      });
     }
     const cause = causeOf(err);
     const causeMessage = cause instanceof Error ? cause.message : "";
@@ -705,7 +784,7 @@ export class ApiClient {
     const isTlsError = TLS_ERROR_PATTERN.test(code ?? "") || TLS_ERROR_PATTERN.test(causeMessage);
     return new CliError(`Request to ${url} failed: ${oneLine(detail)}`, {
       exitCode: EXIT_RUNTIME,
-      retryable: !isTlsError,
+      retryable: !isTlsError && idempotent,
     });
   }
 
@@ -755,10 +834,13 @@ export class ApiClient {
         ? [...(options.allowStatuses ?? []), 304]
         : (options.allowStatuses ?? []);
 
+    const isIdempotent = isIdempotentRequest(method, options.idempotent);
+    const shouldRetryRateLimit = options.retryRateLimit ?? isIdempotent;
+
     let raw: RawResponse;
     for (let retry = 0; ; retry += 1) {
-      raw = await this.attempt(method, url, headers, payload, options.signal);
-      const delay = (options.retryRateLimit ?? true) && raw.status === 429 ? retryDelayMs(raw.headers["retry-after"]) : null;
+      raw = await this.attempt(method, url, headers, payload, isIdempotent, options.signal);
+      const delay = shouldRetryRateLimit && raw.status === 429 ? retryDelayMs(raw.headers["retry-after"]) : null;
       if (delay === null || retry >= MAX_RATE_LIMIT_RETRIES) {
         break;
       }
@@ -772,10 +854,16 @@ export class ApiClient {
       }
     }
     this.maybeRenewCookie(raw.setCookie, requireAuth, raw.status);
-    return this.finish<T>(raw, method, path, allowStatuses);
+    return this.finish<T>(raw, method, path, allowStatuses, isIdempotent);
   }
 
-  private finish<T>(raw: RawResponse, method: string, path: string, allowStatuses: readonly number[]): ApiResponse<T> {
+  private finish<T>(
+    raw: RawResponse,
+    method: string,
+    path: string,
+    allowStatuses: readonly number[],
+    idempotent: boolean,
+  ): ApiResponse<T> {
     this.checkProtocolHeader(raw.headers);
     const etag = raw.headers["etag"] ?? null;
     const ok = raw.status >= 200 && raw.status < 300;
@@ -830,17 +918,21 @@ export class ApiClient {
     if (allowStatuses.includes(raw.status)) {
       return { status: raw.status, headers: raw.headers, setCookie: raw.setCookie, etag, body: body as T };
     }
-    throw this.buildHttpError(raw, body);
+    throw this.buildHttpError(raw, body, idempotent);
   }
 
-  private buildHttpError(raw: Pick<RawResponse, "status" | "statusText" | "headers">, body: JsonObject): CliError {
+  private buildHttpError(
+    raw: Pick<RawResponse, "status" | "statusText" | "headers">,
+    body: JsonObject,
+    idempotent = true,
+  ): CliError {
     const rawError = nonEmptyString(body["error"]);
     const rawMessage = nonEmptyString(body["message"]);
     const rawReason = nonEmptyString(body["reason"]);
     const errCode = rawError !== undefined ? oneLine(rawError) : `http_${raw.status}`;
     const detail = rawMessage ?? rawReason ?? raw.statusText;
     const prefix = raw.status === 409 || raw.status === 428 ? "Conflict HTTP" : "HTTP";
-    const retryable = RETRYABLE_HTTP_STATUSES.has(raw.status);
+    const retryable = idempotent ? RETRYABLE_HTTP_STATUSES.has(raw.status) : PRE_EXECUTION_RETRYABLE_STATUSES.has(raw.status);
     const parsedWait = retryable
       ? (retryAfterSeconds(raw.headers["retry-after"]) ?? retryAfterFromBody(body["retry_after"]))
       : null;
@@ -950,10 +1042,15 @@ export class ApiClient {
     const stillCatchingUp = (list: readonly CommunityView[]): boolean =>
       list.some((item) => item.status === "connecting" || item.status === "closed");
 
+    let timedOutByBudget = false;
     let targets = select(latest);
     while (targets.length > 0 && stillCatchingUp(targets)) {
+      if (isAborted()) {
+        break;
+      }
       const remaining = deadline - performance.now();
-      if (remaining <= 0 || isAborted()) {
+      if (remaining <= 0) {
+        timedOutByBudget = true;
         break;
       }
       try {
@@ -964,8 +1061,12 @@ export class ApiClient {
         }
         throw err;
       }
+      if (isAborted()) {
+        break;
+      }
       const pollRemaining = deadline - performance.now();
-      if (pollRemaining <= 0 || isAborted()) {
+      if (pollRemaining <= 0) {
+        timedOutByBudget = true;
         break;
       }
       const poll = createBudgetSignal(pollRemaining);
@@ -973,6 +1074,7 @@ export class ApiClient {
         latest = await this.communities(poll.combined);
       } catch (err) {
         if (poll.budget.aborted && !isAborted()) {
+          timedOutByBudget = true;
           break;
         }
         throw err;
@@ -988,7 +1090,10 @@ export class ApiClient {
       targets.length > 0 &&
       (wanted === null || targets.length === wanted.size) &&
       targets.every((item) => item.status === "live");
-    const timedOut = stillCatchingUp(targets) && performance.now() >= deadline;
+    const timedOut =
+      stillCatchingUp(targets) &&
+      !isAborted() &&
+      (timedOutByBudget || boundedMs === 0 || performance.now() >= deadline);
     return {
       communities: latest,
       statuses,

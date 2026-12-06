@@ -4,7 +4,7 @@ import { MAX_EVENT_CONTENT_BYTES, utf8ByteLength } from "../domain.js";
 import { CliError, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
 import { displayText, errOut } from "../output.js";
 import type { Priority } from "../types.js";
-import { errorMessage, nonEmptyString, type JsonObject } from "../util.js";
+import { errorMessage, nonEmptyString, shellQuoteArg, type JsonObject } from "../util.js";
 import { PROGRAM } from "../version.js";
 
 export interface CreatedTaskResponse {
@@ -12,9 +12,10 @@ export interface CreatedTaskResponse {
   key: string | null;
 }
 
-/** Rejects explicit `--title` values containing embedded CR/LF newlines. */
+/** Rejects explicit `--title` values containing embedded line breaks (CR/LF/VT/FF/NEL/LS/PS). */
 export function assertSingleLineTitle(rawTitle: string | undefined): void {
-  if (rawTitle !== undefined && /[\r\n]/.test(rawTitle)) {
+  // eslint-disable-next-line no-control-regex -- rejecting line-break control characters in titles is intentional
+  if (rawTitle !== undefined && /[\r\n\u000b\u000c\u0085\u2028\u2029]/.test(rawTitle)) {
     throw new CliError("--title must be a single line.", { exitCode: EXIT_VALIDATION });
   }
 }
@@ -90,12 +91,12 @@ export async function applyCreatedTaskMeta(
     return { metaApplied: true };
   } catch (err) {
     const metaErr = errorMessage(err);
-    const metaCmdParts = [`${PROGRAM} meta ${key}`];
+    const metaCmdParts = [`${PROGRAM} meta ${shellQuoteArg(key)}`];
     if (priority !== "normal") {
-      metaCmdParts.push(`--priority ${priority}`);
+      metaCmdParts.push(`--priority ${shellQuoteArg(priority)}`);
     }
     if (labels.length > 0) {
-      metaCmdParts.push(`--labels ${labels.join(",")}`);
+      metaCmdParts.push(`--labels ${shellQuoteArg(labels.join(","))}`);
     }
     const message =
       `Task ${key} (${root}) was created, but applying priority/labels failed (${metaErr}). ` +

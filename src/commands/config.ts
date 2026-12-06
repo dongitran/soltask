@@ -1,8 +1,11 @@
-import { normalizeServerUrl, saveConfig } from "../config.js";
+import { normalizeServerUrl, sameServerScope, saveConfig, withoutSessionFields } from "../config.js";
 import type { CommandContext, CommandSpec } from "../context.js";
 import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
 import { displayText, emitJson, out } from "../output.js";
 import { nonEmptyString, oneLine, type JsonObject } from "../util.js";
+import { PROGRAM } from "../version.js";
+
+const UNSETTABLE_KEYS: ReadonlySet<string> = new Set(["community", "server"]);
 
 type AuthMode = "cookie" | "bearer" | "none";
 
@@ -77,6 +80,20 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
 
   const cfg = ctx.config();
   const previous = nonEmptyString(cfg[key]) ?? null;
+  const isServer = key === "server";
+  const scopeChanged = isServer && previous !== null && !sameServerScope(previous, value);
+  const shouldClearSession = isServer && (previous === null || !sameServerScope(previous, value));
+  const { config: stripped, removed: sessionCleared } = shouldClearSession
+    ? withoutSessionFields(cfg)
+    : { config: { ...cfg }, removed: false };
+  const communityCleared = scopeChanged && Object.hasOwn(stripped, "community");
+  const previousCommunity = communityCleared ? nonEmptyString(cfg["community"]) : undefined;
+  if (communityCleared) {
+    delete stripped["community"];
+  }
+  const serverClearFields = isServer
+    ? { session_cleared: sessionCleared, community_cleared: communityCleared }
+    : {};
 
   if (ctx.global.dryRun) {
     const plan: JsonObject = {
@@ -87,16 +104,27 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
       key,
       value,
       previous,
+      ...serverClearFields,
     };
     if (ctx.global.json) {
       emitJson(plan);
     } else {
       out(`Dry run: would set ${key}=${displayText(value)} in ${displayText(ctx.configPath)}.`);
+      if (sessionCleared) {
+        out(
+          `Dry run: would clear saved session${previous === null ? "" : ` for ${displayText(previous)}`}; run '${PROGRAM} login' for ${displayText(value)}.`,
+        );
+      }
+      if (communityCleared) {
+        out(
+          `Dry run: would clear saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`,
+        );
+      }
     }
     return Promise.resolve(EXIT_OK);
   }
 
-  const nextCfg: JsonObject = { ...cfg, [key]: value };
+  const nextCfg: JsonObject = { ...stripped, [key]: value };
   saveConfig(ctx.configPath, nextCfg);
 
   if (ctx.global.json) {
@@ -106,25 +134,47 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
       key,
       value,
       previous,
+      ...serverClearFields,
     });
   } else {
     out(`Set ${key}=${displayText(value)} in ${displayText(ctx.configPath)}.`);
+    if (sessionCleared) {
+      out(
+        `Cleared saved session${previous === null ? "" : ` for ${displayText(previous)}`}; run '${PROGRAM} login' for ${displayText(value)}.`,
+      );
+    }
+    if (communityCleared) {
+      out(`Cleared saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`);
+    }
   }
   return Promise.resolve(EXIT_OK);
 }
 
-/** `config unset <KEY>`: removes `community` from the local config file. */
+/** `config unset <KEY>`: removes `community` or `server` (and any server-bound session/community) from the local config file. */
 export function cmdConfigUnset(ctx: CommandContext): Promise<number> {
   const key = (ctx.positionals[0] ?? "").trim().toLowerCase();
-  if (key !== "community") {
-    throw new CliError(`Unsupported config key '${key}'. Supported keys for unset: community.`, {
+  if (!UNSETTABLE_KEYS.has(key)) {
+    throw new CliError(`Unsupported config key '${key}'. Supported keys for unset: community, server.`, {
       exitCode: EXIT_VALIDATION,
     });
   }
 
   const cfg = ctx.config();
+  const isServer = key === "server";
   const existed = Object.hasOwn(cfg, key);
   const previous = nonEmptyString(cfg[key]) ?? null;
+  const { config: stripped, removed: sessionCleared } = isServer
+    ? withoutSessionFields(cfg)
+    : { config: { ...cfg }, removed: false };
+  const communityCleared = isServer && Object.hasOwn(stripped, "community");
+  const previousCommunity = communityCleared ? nonEmptyString(cfg["community"]) : undefined;
+  if (communityCleared) {
+    delete stripped["community"];
+  }
+  delete stripped[key];
+  const serverClearFields = isServer
+    ? { session_cleared: sessionCleared, community_cleared: communityCleared }
+    : {};
 
   if (ctx.global.dryRun) {
     const plan: JsonObject = {
@@ -135,19 +185,26 @@ export function cmdConfigUnset(ctx: CommandContext): Promise<number> {
       key,
       removed: existed,
       previous,
+      ...serverClearFields,
     };
     if (ctx.global.json) {
       emitJson(plan);
     } else {
       out(`Dry run: would unset ${key} in ${displayText(ctx.configPath)}.`);
+      if (sessionCleared) {
+        out(`Dry run: would clear saved session${previous !== null ? ` for ${displayText(previous)}` : ""}.`);
+      }
+      if (communityCleared) {
+        out(
+          `Dry run: would clear saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`,
+        );
+      }
     }
     return Promise.resolve(EXIT_OK);
   }
 
-  if (existed) {
-    const nextCfg: JsonObject = { ...cfg };
-    delete nextCfg[key];
-    saveConfig(ctx.configPath, nextCfg);
+  if (existed || sessionCleared || communityCleared) {
+    saveConfig(ctx.configPath, stripped);
   }
 
   if (ctx.global.json) {
@@ -157,11 +214,20 @@ export function cmdConfigUnset(ctx: CommandContext): Promise<number> {
       key,
       removed: existed,
       previous,
+      ...serverClearFields,
     });
-  } else if (existed) {
-    out(`Unset ${key} in ${displayText(ctx.configPath)}.`);
   } else {
-    out(`Config key '${key}' was not set.`);
+    if (existed) {
+      out(`Unset ${key} in ${displayText(ctx.configPath)}.`);
+    } else {
+      out(`Config key '${key}' was not set.`);
+    }
+    if (sessionCleared) {
+      out(`Cleared saved session${previous !== null ? ` for ${displayText(previous)}` : ""}.`);
+    }
+    if (communityCleared) {
+      out(`Cleared saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`);
+    }
   }
   return Promise.resolve(EXIT_OK);
 }
@@ -183,8 +249,8 @@ const configSubcommands: readonly CommandSpec[] = [
   },
   {
     name: "unset",
-    summary: "Remove default community from local config",
-    usage: "config unset <community>",
+    summary: "Remove default community or server URL from local config",
+    usage: "config unset <community|server>",
     positionals: { min: 1, max: 1 },
     handler: cmdConfigUnset,
   },

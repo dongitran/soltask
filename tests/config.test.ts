@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  COOKIE_VALUE_RE,
   ENV_COMMUNITY,
   ENV_CONFIG,
   ENV_COOKIE,
@@ -15,7 +16,9 @@ import {
   hasSavedCredentials,
   inspectConfigFile,
   isNonLoopbackHttp,
+  isSafeCookieValue,
   isSafeHeaderValue,
+  isWithinServerScope,
   loadConfig,
   normalizeServerUrl,
   parseCookiePair,
@@ -24,6 +27,7 @@ import {
   resolveServer,
   resolveSession,
   sameServerOrigin,
+  sameServerScope,
   saveConfig,
   serverOrigin,
   withoutSessionFields,
@@ -91,6 +95,22 @@ describe("URL validation and origin helpers", () => {
     expect(sameServerOrigin("https://board.example.com:443/a", "https://BOARD.example.com/b")).toBe(true);
     expect(sameServerOrigin("https://board.example.com", "http://board.example.com")).toBe(false);
     expect(sameServerOrigin("https://board.example.com:8443", "https://board.example.com")).toBe(false);
+
+    expect(sameServerScope("https://board.example.com:443/app/", "https://BOARD.example.com/app")).toBe(true);
+    expect(sameServerScope("https://board.example.com/", "https://board.example.com")).toBe(true);
+    expect(sameServerScope("https://board.example.com/app", "https://board.example.com/other")).toBe(false);
+    expect(sameServerScope("https://board.example.com/app", "https://board.example.com/app/sub")).toBe(false);
+    expect(sameServerScope("https://board.example.com/app", "http://board.example.com/app")).toBe(false);
+    expect(sameServerScope("bad", "https://board.example.com")).toBe(false);
+
+    expect(isWithinServerScope("https://board.example.com:443/app/", "https://board.example.com/app")).toBe(true);
+    expect(isWithinServerScope("https://board.example.com/app/sub", "https://board.example.com/app")).toBe(true);
+    expect(isWithinServerScope("https://board.example.com/other", "https://board.example.com/app")).toBe(false);
+    expect(isWithinServerScope("https://board.example.com/app2", "https://board.example.com/app")).toBe(false);
+    expect(isWithinServerScope("https://board.example.com", "https://board.example.com/app")).toBe(false);
+    expect(isWithinServerScope("https://board.example.com/any/path", "https://board.example.com")).toBe(true);
+    expect(isWithinServerScope("https://board.example.com/any/path", "https://board.example.com/")).toBe(true);
+    expect(isWithinServerScope("http://board.example.com/app", "https://board.example.com/app")).toBe(false);
 
     expect(isNonLoopbackHttp("http://board.example.com")).toBe(true);
     expect(isNonLoopbackHttp("https://board.example.com")).toBe(false);
@@ -301,8 +321,30 @@ describe("resolveServer, resolveCommunity, and resolveSession", () => {
     expect(hasSavedCredentials(savedCfg)).toBe(true);
     expect(hasSavedCredentials({})).toBe(false);
 
-    // Same origin (even different path) -> uses saved cookie session.
-    expect(resolveSession(savedCfg, "https://board.example.com:443/other", {})).toEqual({
+    // Same origin + matching or nested base path -> uses saved cookie session.
+    expect(resolveSession(savedCfg, "https://board.example.com:443/app/", {})).toEqual({
+      mode: "cookie",
+      source: "config",
+      cookieName: "task_board_session_3000",
+      cookieValue: "sid_saved",
+      unlock: "u".repeat(43),
+    });
+    expect(resolveSession(savedCfg, "https://board.example.com:443/app/sub", {})).toEqual({
+      mode: "cookie",
+      source: "config",
+      cookieName: "task_board_session_3000",
+      cookieValue: "sid_saved",
+      unlock: "u".repeat(43),
+    });
+
+    // Sibling base path or prefix collision on same origin -> refuses saved credentials!
+    expect(resolveSession(savedCfg, "https://board.example.com:443/other", {})).toBeNull();
+    expect(resolveSession(savedCfg, "https://board.example.com:443/app2", {})).toBeNull();
+    expect(resolveSession(savedCfg, "https://board.example.com", {})).toBeNull();
+
+    // Root-scoped saved server matches any subpath on the same origin.
+    const rootSavedCfg = { ...savedCfg, server: "https://board.example.com" };
+    expect(resolveSession(rootSavedCfg, "https://board.example.com/nested/path", {})).toEqual({
       mode: "cookie",
       source: "config",
       cookieName: "task_board_session_3000",
@@ -359,6 +401,21 @@ describe("resolveServer, resolveCommunity, and resolveSession", () => {
     expect(isSafeHeaderValue("bad\x7fdel")).toBe(false);
     expect(isSafeHeaderValue("bad\u00e9nonascii")).toBe(false);
 
+    expect(COOKIE_VALUE_RE.test("valid_token-123.+/=")).toBe(true);
+    expect(isSafeCookieValue("valid_token-123.+/=")).toBe(true);
+    expect(isSafeCookieValue('"quoted_token-123"')).toBe(true);
+    expect(isSafeCookieValue('""')).toBe(false);
+    expect(isSafeCookieValue("")).toBe(false);
+    expect(isSafeCookieValue("legit; injected=evil")).toBe(false);
+    expect(isSafeCookieValue("has space")).toBe(false);
+    expect(isSafeCookieValue("has,comma")).toBe(false);
+    expect(isSafeCookieValue('has"quote')).toBe(false);
+    expect(isSafeCookieValue("has\\slash")).toBe(false);
+
+    expect(parseCookiePair('sid="quoted_val"; Path=/')).toEqual({ name: "sid", value: '"quoted_val"' });
+    expect(parseCookiePair("sid=has space; Path=/")).toBeNull();
+    expect(parseCookiePair("sid=has,comma; Path=/")).toBeNull();
+    expect(parseCookiePair("sid=has\\slash; Path=/")).toBeNull();
     expect(parseCookiePair("bad(name)=val")).toBeNull();
     expect(parseCookiePair("bad:name=val")).toBeNull();
     expect(parseCookiePair("sid=val\r\nEvil: 1")).toBeNull();
@@ -413,6 +470,24 @@ describe("resolveServer, resolveCommunity, and resolveSession", () => {
       () =>
         resolveSession(
           { server: url, cookie_name: "sid", cookie_value: `${secret}\r\n`, unlock: "u".repeat(43) },
+          url,
+          {},
+        ),
+      "cookie_value",
+    );
+    expectAuthNoEcho(
+      () =>
+        resolveSession(
+          { server: url, cookie_name: "sid", cookie_value: `${secret}; injected=evil`, unlock: "u".repeat(43) },
+          url,
+          {},
+        ),
+      "cookie_value",
+    );
+    expectAuthNoEcho(
+      () =>
+        resolveSession(
+          { server: url, cookie_name: "sid", cookie_value: `${secret} space`, unlock: "u".repeat(43) },
           url,
           {},
         ),

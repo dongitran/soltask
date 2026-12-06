@@ -10,6 +10,7 @@ import {
   ENV_UNLOCK_KEY,
   hasEnvCredentials,
   hasSavedCredentials,
+  isWithinServerScope,
   loadConfig,
   resolveCommunity,
   resolveConfigPath,
@@ -91,20 +92,18 @@ function firstPositional(args: readonly string[], options: ParseOptions): { valu
   return undefined;
 }
 
-const DASH_DRAFT_ID_RE = /^-[\w-]{15}$/;
+const FULL_DASH_DRAFT_ID_RE = /^-[\w-]{15}$/;
+const SINGLE_DASH_DRAFT_ID_RE = /^-[^-][\w-]{4,14}$/;
+const NEGATIVE_NUMBER_RE = /^-\d/;
 
 function without(args: readonly string[], index: number): string[] {
   return args.filter((_, position) => position !== index);
 }
 
-/**
- * Extracts leading-dash 16-char base64url draft IDs (`-…` / `--…`) as positionals before strict `parseArgs`,
- * stopping at `--` and skipping values consumed by string-taking options so real options stay parsed strictly.
- */
-function extractDashDraftIds(
-  args: readonly string[],
-  options: ParseOptions,
-): { args: string[]; draftIds: string[] } {
+function buildOptionMaps(options: ParseOptions): {
+  longTypes: Map<string, "boolean" | "string">;
+  shortTypes: Map<string, "boolean" | "string">;
+} {
   const longTypes = new Map<string, "boolean" | "string">();
   const shortTypes = new Map<string, "boolean" | "string">();
   for (const [name, spec] of Object.entries(options)) {
@@ -113,6 +112,94 @@ function extractDashDraftIds(
       shortTypes.set(spec.short, spec.type);
     }
   }
+  return { longTypes, shortTypes };
+}
+
+function isKnownOptionToken(
+  token: string,
+  longTypes: ReadonlyMap<string, "boolean" | "string">,
+  shortTypes: ReadonlyMap<string, "boolean" | "string">,
+): boolean {
+  if (token.startsWith("--")) {
+    const eq = token.indexOf("=");
+    const name = eq === -1 ? token.slice(2) : token.slice(2, eq);
+    return longTypes.has(name);
+  }
+  if (token.length === 2 && token.startsWith("-")) {
+    return shortTypes.has(token[1] ?? "");
+  }
+  return false;
+}
+
+/**
+ * Safely rewrites `["--opt", next]` to `["--opt=" + next]` ONLY for unambiguous non-flag values
+ * (containing whitespace/newline, starting with a negative digit, or a 16-char dash draft ID for `--id`/`--draft-id`)
+ * so typos like `--title --dryrun` or `--title -v` are never silently swallowed as values.
+ */
+function normalizeDashOptionValues(args: readonly string[], options: ParseOptions): string[] {
+  const { longTypes, shortTypes } = buildOptionMaps(options);
+  const normalized: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === undefined) {
+      continue;
+    }
+    if (token === "--") {
+      normalized.push(...args.slice(i));
+      break;
+    }
+    if (token.startsWith("--") && !token.includes("=")) {
+      const name = token.slice(2);
+      const kind = longTypes.get(name);
+      if (kind === "string" && i + 1 < args.length) {
+        const next = args[i + 1];
+        if (next !== undefined) {
+          const isUnambiguousValue =
+            next.startsWith("-") &&
+            next !== "--" &&
+            !isKnownOptionToken(next, longTypes, shortTypes) &&
+            (/\s/.test(next) ||
+              NEGATIVE_NUMBER_RE.test(next) ||
+              ((name === "id" || name === "draft-id") && FULL_DASH_DRAFT_ID_RE.test(next)));
+          if (isUnambiguousValue) {
+            normalized.push(`${token}=${next}`);
+            i += 1;
+            continue;
+          }
+          normalized.push(token, next);
+          i += 1;
+          continue;
+        }
+      }
+    } else if (token.length === 2 && token.startsWith("-") && shortTypes.get(token[1] ?? "") === "string" && i + 1 < args.length) {
+      const next = args[i + 1];
+      if (next !== undefined) {
+        normalized.push(token, next);
+        i += 1;
+        continue;
+      }
+    }
+    normalized.push(token);
+  }
+  return normalized;
+}
+
+function isDashDraftIdToken(token: string): boolean {
+  if (token.startsWith("--")) {
+    return FULL_DASH_DRAFT_ID_RE.test(token) && /[A-Z0-9_]/.test(token);
+  }
+  return SINGLE_DASH_DRAFT_ID_RE.test(token);
+}
+
+/**
+ * Extracts leading-dash base64url draft IDs/prefixes (`-…` or mixed-case/digit 16-char `--…`) as positionals before
+ * strict `parseArgs`, stopping at `--` and skipping registered options (and never hijacking lowercase kebab `--flag`s).
+ */
+function extractDashDraftIds(
+  args: readonly string[],
+  options: ParseOptions,
+): { args: string[]; draftIds: string[] } {
+  const { longTypes, shortTypes } = buildOptionMaps(options);
   const filtered: string[] = [];
   const draftIds: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -139,7 +226,7 @@ function extractDashDraftIds(
         }
         continue;
       }
-      if (DASH_DRAFT_ID_RE.test(token)) {
+      if (isDashDraftIdToken(token)) {
         draftIds.push(token);
         continue;
       }
@@ -160,7 +247,7 @@ function extractDashDraftIds(
         continue;
       }
     }
-    if (DASH_DRAFT_ID_RE.test(token)) {
+    if (isDashDraftIdToken(token)) {
       draftIds.push(token);
       continue;
     }
@@ -213,8 +300,9 @@ function parseCommandLine(argv: readonly string[], registry: readonly CommandSpe
 
   const spec = path[path.length - 1];
   const parseOpts = toParseOptions(GLOBAL_OPTIONS, ...path.map((step) => step.options));
+  const normalizedArgs = normalizeDashOptionValues(rest, parseOpts);
   const expectsDraftId = path[0]?.name === "draft" && (spec?.positionals?.max ?? 0) > 0;
-  const prepared = expectsDraftId ? extractDashDraftIds(rest, parseOpts) : { args: rest, draftIds: [] };
+  const prepared = expectsDraftId ? extractDashDraftIds(normalizedArgs, parseOpts) : { args: normalizedArgs, draftIds: [] };
   let parsed;
   try {
     parsed = parseArgs({
@@ -224,8 +312,13 @@ function parseCommandLine(argv: readonly string[], registry: readonly CommandSpe
       allowPositionals: true,
     });
   } catch (err) {
-    const message = oneLine(errorMessage(err).split(/\.\s+/)[0] ?? "Invalid arguments").trim();
-    const unknownOption = errorCode(err) === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
+    const code = errorCode(err);
+    const rawMessage = errorMessage(err);
+    const message =
+      code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE"
+        ? oneLine(rawMessage).replace(/\s+/g, " ").trim()
+        : oneLine(rawMessage.split(/\.\s+/)[0] ?? "Invalid arguments").trim();
+    const unknownOption = code === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
     const where = [PROGRAM, ...path.map((step) => step.name)].join(" ");
     throw new CliError(unknownOption ? `${message}. Run '${where} --help' to list its options.` : message, {
       exitCode: EXIT_VALIDATION,
@@ -323,8 +416,13 @@ export function buildMissingAuthHint(cfg: Readonly<JsonObject>, serverUrl: strin
     return `(${ENV_COOKIE} must be formatted as name=value.)`;
   }
   const savedServer = nonEmptyString(cfg["server"]);
-  if (!hasEnvCredentials(env) && hasSavedCredentials(cfg) && savedServer !== undefined && !sameServerOrigin(serverUrl, savedServer)) {
-    return `(A saved login exists for ${savedServer}, which has a different origin.)`;
+  if (!hasEnvCredentials(env) && hasSavedCredentials(cfg) && savedServer !== undefined) {
+    if (!sameServerOrigin(serverUrl, savedServer)) {
+      return `(A saved login exists for ${savedServer}, which has a different origin.)`;
+    }
+    if (!isWithinServerScope(serverUrl, savedServer)) {
+      return `(A saved login exists for ${savedServer}, which has a different base path.)`;
+    }
   }
   return undefined;
 }
@@ -348,7 +446,7 @@ export function createCookieRenewalHandler(
     try {
       const diskCfg = loadConfig(configPath);
       const diskServer = nonEmptyString(diskCfg["server"]);
-      if (diskServer === undefined || !sameServerOrigin(serverUrl, diskServer)) {
+      if (diskServer === undefined || !isWithinServerScope(serverUrl, diskServer)) {
         return;
       }
       if (diskCfg["unlock"] !== expectedUnlock) {
@@ -363,7 +461,7 @@ export function createCookieRenewalHandler(
       saveConfig(configPath, updated);
       onUpdate?.(updated);
     } catch (err) {
-      errOut(`Warning: could not persist renewed session cookie: ${errorMessage(err)}`);
+      errOut(`Warning: could not persist renewed session cookie: ${stripControls(errorMessage(err))}`);
     }
   };
 }

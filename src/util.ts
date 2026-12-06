@@ -72,7 +72,7 @@ export function splitCsvList(items: readonly string[] | undefined): string[] {
 // C0 controls (except tab and LF when `keepLayout`), DEL, C1 controls, and Unicode Bidi overrides/isolates.
 // Server-provided text reaches a terminal through these helpers, and stray escape/CR/Bidi bytes must not spoof output.
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
-const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f]/g;
+const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
 const CONTROL_STRIP = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -92,6 +92,17 @@ export function stripControls(value: string): string {
 /** True when `value` contains any control character other than tab, LF or CR. */
 export function hasDisallowedControls(value: string): boolean {
   return CONTROL_KEEP_LAYOUT_TEST.test(value);
+}
+
+const SAFE_SHELL_ARG_RE = /^[A-Za-z0-9_.:/@+,-]+$/;
+
+/** Returns `value` bare when it contains only safe shell token characters, otherwise POSIX single-quoted `'...'`. */
+export function shellQuoteArg(value: string): string {
+  const clean = oneLine(value);
+  if (SAFE_SHELL_ARG_RE.test(clean)) {
+    return clean;
+  }
+  return `'${clean.replace(/'/g, "'\\''")}'`;
 }
 
 export function truncate(value: string, max: number): string {

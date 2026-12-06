@@ -43,7 +43,7 @@ export function outRaw(text: string): void {
   current().stdout.write(stdoutIsTty() ? stripControls(text) : text);
 }
 
-const JSON_C1_CONTROLS = /[\u007f-\u009f]/g;
+const JSON_C1_CONTROLS = /[\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g;
 
 function stringifySafeJson(data: unknown, indent?: number): string {
   return JSON.stringify(data, null, indent).replace(

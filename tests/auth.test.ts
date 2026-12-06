@@ -77,7 +77,16 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       const byEnv = await run(["login", "--server", fake.url], sandbox, { env: { SOLTASK_NSEC: TEST_NSEC } });
       expect(byEnv.code).toBe(EXIT_OK);
       expect(byEnv.stdout).not.toContain(TEST_NSEC);
-      expect(byEnv.stderr).toBe("");
+      expect(byEnv.stderr).not.toContain("--nsec");
+      expect(byEnv.stderr).not.toContain("shell history");
+
+      const byEnvWin = await run(["login", "--server", fake.url], sandbox, {
+        env: { SOLTASK_NSEC: TEST_NSEC },
+        platform: "win32",
+      });
+      expect(byEnvWin.code).toBe(EXIT_OK);
+      expect(byEnvWin.stderr).not.toContain("--nsec");
+      expect(byEnvWin.stderr).not.toContain("shell history");
     });
 
     it("supports --dry-run without sending any request and validates mutually exclusive or missing inputs", async () => {

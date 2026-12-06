@@ -1,5 +1,5 @@
 import { fork } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -298,5 +298,70 @@ setTimeout(() => {
     expect(updated).not.toBeNull();
     expect(loadConfig(cfgPath)["cookie_value"]).toBe("cookie_after_lock");
     await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  });
+
+  it("records a random nonce, verifies lock ownership before unlinking, cleans up failed writeSync, and retries transient EPERM/EBUSY on stale unlink", () => {
+    const dir = tempDir();
+    const cfgPath = join(dir, "soltask", "config.json");
+    mkdirSync(join(dir, "soltask"), { recursive: true });
+    const lockPath = `${cfgPath}.lock`;
+
+    // 1. Lock metadata includes a 16-hex nonce; if another process reclaimed and replaced the lock, finally MUST NOT unlink it
+    withConfigLock(cfgPath, () => {
+      const meta = JSON.parse(readFileSync(lockPath, "utf8")) as { nonce?: unknown };
+      expect(typeof meta.nonce).toBe("string");
+      expect(meta.nonce).toMatch(/^[0-9a-f]{16}$/);
+      // Simulate stale reclamation by a newer owner writing a different nonce
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, host: hostname(), createdAt: Date.now(), nonce: "ffffffffffffffff" }),
+      );
+    });
+    expect(existsSync(lockPath)).toBe(true);
+    expect((JSON.parse(readFileSync(lockPath, "utf8")) as { nonce: string }).nonce).toBe("ffffffffffffffff");
+    unlinkSync(lockPath);
+
+    // 2. If writeSync fails right after openSync creates lockPath, lockPath is cleaned up instead of left orphaned
+    expect(() =>
+      withConfigLock(cfgPath, () => "never", {
+        fsOps: {
+          writeSync: () => {
+            const err = new Error("ENOSPC: no space left on device") as NodeJS.ErrnoException;
+            err.code = "ENOSPC";
+            throw err;
+          },
+        },
+      }),
+    ).toThrow(/Could not acquire config lock/);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 3. Transient EPERM / EBUSY on stale-lock unlinkSync retries until deadline instead of failing immediately
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, host: hostname(), createdAt: Date.now() }));
+    let unlinkAttempts = 0;
+    const reclaimed = withConfigLock(cfgPath, () => "recovered-after-ebusy", {
+      timeoutMs: 500,
+      staleMs: 60_000,
+      minBackoffMs: 5,
+      maxBackoffMs: 10,
+      fsOps: {
+        unlinkSync: (path) => {
+          unlinkAttempts += 1;
+          if (unlinkAttempts === 1) {
+            const err = new Error("EBUSY") as NodeJS.ErrnoException;
+            err.code = "EBUSY";
+            throw err;
+          }
+          if (unlinkAttempts === 2) {
+            const err = new Error("EPERM") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          }
+          unlinkSync(path);
+        },
+      },
+    });
+    expect(reclaimed).toBe("recovered-after-ebusy");
+    expect(unlinkAttempts).toBeGreaterThanOrEqual(3);
+    expect(existsSync(lockPath)).toBe(false);
   });
 });

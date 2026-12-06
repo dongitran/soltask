@@ -101,8 +101,14 @@ describe("workflows", () => {
       expect(text, name).toContain("--history");
       expect(text, name).toContain("--structural-only --history");
       expect(text, name).toContain("github.repository == 'dongitran/soltask'");
-      expect(text, name).toContain("dependabot[bot]");
+      expect(text, name).toContain("github.event.pull_request.user.id == 49699333");
+      expect(text, name).toContain("github.event.pull_request.user.id != 49699333");
+      expect(text, name).not.toContain("dependabot[bot]");
       expect(text, name).not.toContain('if [[ -n "$NEUTRALITY_DENYLIST" ]]');
+    }
+    for (const name of names) {
+      const text = read(`.github/workflows/${name}.yml`);
+      expect(text, `${name} must not use spoofable github.actor`).not.toContain("github.actor");
     }
   });
 

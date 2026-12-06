@@ -1302,6 +1302,15 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(scopedItems.length).toBeGreaterThan(0);
       expect(scopedItems.every((i) => i.community === "team" && i.task.key === "TM-1")).toBe(true);
 
+      // Explicit activity --task <other>:<KEY> overrides configured default community (-c team)
+      const overrideScoped = await run(["activity", "-c", "team", "--task", "ops:OPS-1", "--json"], sandbox);
+      expect(overrideScoped.code).toBe(EXIT_OK);
+      const overrideItems = (
+        JSON.parse(overrideScoped.stdout) as { items: Array<{ community: string; task: { key: string } }> }
+      ).items;
+      expect(overrideItems.length).toBeGreaterThan(0);
+      expect(overrideItems.every((i) => i.community === "ops" && i.task.key === "OPS-1")).toBe(true);
+
       // Deterministic event.id tie-breaker when timestamps match ("bb..." < "cc...")
       const tied = await run(["activity", "-c", "team", "--json"], sandbox);
       expect((JSON.parse(tied.stdout) as { items: Array<{ event: { id: string } }> }).items.slice(0, 2).map((i) => i.event.id)).toEqual([
@@ -1386,7 +1395,13 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect((await run(["list", "--col", ""], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--priority", ""], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--reason", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--label", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--labels", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--label", "backend", "--label", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--labels", "backend", "--labels", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["agents", "--status", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["agents", "--kind", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["agents", "--kind", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
 
       // list --help documents reason types
       const listHelp = await run(["list", "--help"], sandbox);

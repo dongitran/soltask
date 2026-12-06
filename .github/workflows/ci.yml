@@ -47,16 +47,14 @@ jobs:
           github.repository != 'dongitran/soltask' ||
           (github.event_name == 'pull_request' &&
             (github.event.pull_request.head.repo.full_name != github.repository ||
-              github.actor == 'dependabot[bot]' ||
-              github.event.pull_request.user.login == 'dependabot[bot]'))
+              github.event.pull_request.user.id == 49699333))
         run: npm run neutrality -- --structural-only --history
       - name: Check neutrality
         if: >-
           github.repository == 'dongitran/soltask' &&
           (github.event_name != 'pull_request' ||
             (github.event.pull_request.head.repo.full_name == github.repository &&
-              github.actor != 'dependabot[bot]' &&
-              github.event.pull_request.user.login != 'dependabot[bot]'))
+              github.event.pull_request.user.id != 49699333))
         env:
           NEUTRALITY_DENYLIST: ${{ secrets.NEUTRALITY_DENYLIST }}
         run: npm run neutrality -- --history
@@ -116,8 +114,7 @@ jobs:
           github.repository != 'dongitran/soltask' ||
           (github.event_name == 'pull_request' &&
             (github.event.pull_request.head.repo.full_name != github.repository ||
-              github.actor == 'dependabot[bot]' ||
-              github.event.pull_request.user.login == 'dependabot[bot]'))
+              github.event.pull_request.user.id == 49699333))
         env:
           FILENAME: ${{ steps.verify.outputs.filename }}
         run: npm run neutrality -- --tarball-file "${RUNNER_TEMP}/package/${FILENAME}" --structural-only
@@ -126,8 +123,7 @@ jobs:
           github.repository == 'dongitran/soltask' &&
           (github.event_name != 'pull_request' ||
             (github.event.pull_request.head.repo.full_name == github.repository &&
-              github.actor != 'dependabot[bot]' &&
-              github.event.pull_request.user.login != 'dependabot[bot]'))
+              github.event.pull_request.user.id != 49699333))
         env:
           FILENAME: ${{ steps.verify.outputs.filename }}
           NEUTRALITY_DENYLIST: ${{ secrets.NEUTRALITY_DENYLIST }}

@@ -49,10 +49,10 @@ export async function cmdMeta(ctx: CommandContext): Promise<number> {
   }
   const toAdd = splitCsvList(rawAddLabels);
   const toRemoveList = splitCsvList(rawRemoveLabels);
-  if (hasAddLabels && toAdd.length === 0) {
+  if (hasAddLabels && (toAdd.length === 0 || rawAddLabels.some((item) => item.trim() === ""))) {
     throw new CliError("--add-label requires at least one non-empty label.", { exitCode: EXIT_VALIDATION });
   }
-  if (hasRemoveLabels && toRemoveList.length === 0) {
+  if (hasRemoveLabels && (toRemoveList.length === 0 || rawRemoveLabels.some((item) => item.trim() === ""))) {
     throw new CliError("--remove-label requires at least one non-empty label.", { exitCode: EXIT_VALIDATION });
   }
 

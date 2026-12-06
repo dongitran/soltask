@@ -1,4 +1,5 @@
-import { closeSync, constants, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fchmodSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import {
@@ -45,6 +46,7 @@ interface LockMeta {
   pid?: number;
   host?: string;
   createdAt?: number;
+  nonce?: string;
 }
 
 function readLockMeta(lockPath: string): LockMeta | null {
@@ -71,6 +73,7 @@ function readLockMeta(lockPath: string): LockMeta | null {
         ...(typeof parsed["pid"] === "number" ? { pid: parsed["pid"] } : {}),
         ...(typeof parsed["host"] === "string" ? { host: parsed["host"] } : {}),
         ...(typeof parsed["createdAt"] === "number" ? { createdAt: parsed["createdAt"] } : {}),
+        ...(typeof parsed["nonce"] === "string" ? { nonce: parsed["nonce"] } : {}),
       };
     } finally {
       closeSync(fd);
@@ -111,25 +114,42 @@ function isLockStale(lockPath: string, staleMs: number, localHost: string): bool
   return false;
 }
 
+export interface LockFsOps {
+  openSync: (path: string, flags: string, mode: number) => number;
+  fchmodSync: (fd: number, mode: number) => void;
+  writeSync: (fd: number, data: string, position: number | null | undefined, encoding: BufferEncoding) => number;
+  closeSync: (fd: number) => void;
+  unlinkSync: (path: string) => void;
+}
+
 export interface ConfigLockOptions {
   timeoutMs?: number;
   staleMs?: number;
   minBackoffMs?: number;
   maxBackoffMs?: number;
+  fsOps?: Partial<LockFsOps>;
 }
 
 /**
  * Serializes cross-process read-modify-write mutations on `configPath` using an exclusive `<configPath>.lock` file.
- * Refuses symlinked parent directories, reclaims age-expired or local dead-PID stale locks, and always removes the
- * lockfile in `finally`.
+ * Refuses symlinked parent directories, reclaims age-expired or local dead-PID stale locks, verifies lock ownership
+ * via a random nonce before unlinking, and cleans up partially initialized lockfiles on write failure.
  */
 export function withConfigLock<T>(configPath: string, fn: () => T, options: ConfigLockOptions = {}): T {
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
   const minBackoffMs = options.minBackoffMs ?? DEFAULT_LOCK_MIN_BACKOFF_MS;
   const maxBackoffMs = Math.max(minBackoffMs, options.maxBackoffMs ?? DEFAULT_LOCK_MAX_BACKOFF_MS);
+  const fsOps: LockFsOps = {
+    openSync: options.fsOps?.openSync ?? ((path, flags, mode) => openSync(path, flags, mode)),
+    fchmodSync: options.fsOps?.fchmodSync ?? fchmodSync,
+    writeSync: options.fsOps?.writeSync ?? ((fd, data, pos, enc) => writeSync(fd, data, pos, enc)),
+    closeSync: options.fsOps?.closeSync ?? closeSync,
+    unlinkSync: options.fsOps?.unlinkSync ?? unlinkSync,
+  };
   const lockPath = `${configPath}.lock`;
   const localHost = hostname();
+  const nonce = randomBytes(8).toString("hex");
 
   try {
     refuseLinkedDirectory(configPath, "write");
@@ -148,12 +168,24 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
   let acquired = false;
   while (!acquired) {
     try {
-      const fd = openSync(lockPath, "wx", 0o600);
+      const fd = fsOps.openSync(lockPath, "wx", 0o600);
+      let written = false;
       try {
-        const payload = JSON.stringify({ pid: process.pid, host: localHost, createdAt: Date.now() });
-        writeSync(fd, `${payload}\n`, undefined, "utf8");
+        if (process.platform !== "win32") {
+          fsOps.fchmodSync(fd, 0o600);
+        }
+        const payload = JSON.stringify({ pid: process.pid, host: localHost, createdAt: Date.now(), nonce });
+        fsOps.writeSync(fd, `${payload}\n`, undefined, "utf8");
+        written = true;
       } finally {
-        closeSync(fd);
+        fsOps.closeSync(fd);
+        if (!written) {
+          try {
+            fsOps.unlinkSync(lockPath);
+          } catch {
+            // Best-effort cleanup of a partially initialized lockfile.
+          }
+        }
       }
       acquired = true;
     } catch (err) {
@@ -164,15 +196,20 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
       }
       if (isLockStale(lockPath, staleMs, localHost)) {
         try {
-          unlinkSync(lockPath);
+          fsOps.unlinkSync(lockPath);
+          continue;
         } catch (unlinkErr) {
-          if (errorCode(unlinkErr) !== "ENOENT") {
+          const code = errorCode(unlinkErr);
+          if (code === "ENOENT") {
+            continue;
+          }
+          if (code !== "EPERM" && code !== "EBUSY") {
             throw new CliError(`Could not reclaim stale config lock ${lockPath}: ${errorMessage(unlinkErr)}`, {
               exitCode: EXIT_RUNTIME,
             });
           }
+          // Transient Windows EPERM/EBUSY on stale-lock unlink: fall through to bounded retry until deadline.
         }
-        continue;
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -192,7 +229,10 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
     return fn();
   } finally {
     try {
-      unlinkSync(lockPath);
+      const current = readLockMeta(lockPath);
+      if (current?.nonce === nonce) {
+        fsOps.unlinkSync(lockPath);
+      }
     } catch {
       // Best-effort cleanup of the lock file.
     }

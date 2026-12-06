@@ -165,11 +165,16 @@ describe("meta command", () => {
     // Invalid priority choice
     expect((await run(["meta", "TM-1", "--priority", "p0"], sandbox)).code).toBe(EXIT_VALIDATION);
 
-    // Empty --labels / --add-label / --remove-label (empty --labels MUST NOT silently clear labels!)
+    // Empty --labels / --add-label / --remove-label (including mixed repeatable empty entries)
     expect((await run(["meta", "TM-1", "--labels", ""], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["meta", "TM-1", "--labels", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
+    expect((await run(["meta", "TM-1", "--labels", "backend", "--labels", ""], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["meta", "TM-1", "--add-label", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
+    expect((await run(["meta", "TM-1", "--add-label", "backend", "--add-label", ""], sandbox)).code).toBe(EXIT_VALIDATION);
     expect((await run(["meta", "TM-1", "--remove-label", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
+    expect((await run(["meta", "TM-1", "--remove-label", "backend", "--remove-label", "   "], sandbox)).code).toBe(
+      EXIT_VALIDATION,
+    );
 
     // meta uses resolveTaskTarget (ZERO detail GET /api/tasks/team/<ROOT> for key lookup!)
     fake.requests.length = 0;

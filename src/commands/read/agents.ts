@@ -23,7 +23,11 @@ export async function cmdAgents(ctx: CommandContext): Promise<number> {
     throw new CliError("--channel cannot be empty.", { exitCode: EXIT_VALIDATION });
   }
   const channelSlug = rawChannel?.trim().replace(/^#/, "").toLowerCase();
-  const kindFilter = ctx.opt("kind")?.trim().toLowerCase();
+  const rawKind = ctx.opt("kind");
+  if (rawKind?.trim() === "") {
+    throw new CliError("--kind cannot be empty.", { exitCode: EXIT_VALIDATION });
+  }
+  const kindFilter = rawKind?.trim().toLowerCase();
   const qLower = ctx.opt("q")?.trim().toLowerCase() ?? "";
 
   const client = ctx.client();
@@ -74,7 +78,7 @@ export async function cmdAgents(ctx: CommandContext): Promise<number> {
       if (channelSlug !== undefined && !agent.channels.some((ch) => ch.toLowerCase() === channelSlug)) {
         return false;
       }
-      if (kindFilter !== undefined && kindFilter !== "" && agent.kind.toLowerCase() !== kindFilter) {
+      if (kindFilter !== undefined && agent.kind.toLowerCase() !== kindFilter) {
         return false;
       }
       if (qLower !== "") {

@@ -44,7 +44,11 @@ export async function cmdList(ctx: CommandContext): Promise<number> {
     PRIORITIES.join(", "),
   );
   const riskSet = parseRiskFilter(ctx.optList("risk"));
-  const labels = splitCsvList([...ctx.optList("label"), ...ctx.optList("labels")]).map((label) => label.toLowerCase());
+  const rawLabels = [...ctx.optList("label"), ...ctx.optList("labels")];
+  const labels = splitCsvList(rawLabels).map((label) => label.toLowerCase());
+  if (rawLabels.length > 0 && (labels.length === 0 || rawLabels.some((item) => item.trim() === ""))) {
+    throw new CliError("--label / --labels cannot be empty.", { exitCode: EXIT_VALIDATION });
+  }
   const rawChannel = ctx.opt("channel");
   if (rawChannel?.trim() === "") {
     throw new CliError("--channel cannot be empty.", { exitCode: EXIT_VALIDATION });

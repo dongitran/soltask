@@ -34,7 +34,7 @@ export async function cmdActivity(ctx: CommandContext): Promise<number> {
 
   const client = ctx.client();
   const configured = ctx.community();
-  const effectiveCommunity = configured ?? scopedTaskCommunity;
+  const effectiveCommunity = scopedTaskCommunity ?? configured;
   const fetchLimit =
     typeFilter !== "all" || taskFilterLower !== undefined ? MAX_ACTIVITY_LIMIT : Math.min(limit + 1, MAX_ACTIVITY_LIMIT);
 

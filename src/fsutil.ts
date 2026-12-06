@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { CliError, EXIT_VALIDATION } from "./errors.js";
-import { errorCode, errorMessage } from "./util.js";
+import { errorCode, errorMessage, isObject } from "./util.js";
 
 // Some POSIX open(2) flags are undefined at runtime on Windows even when typed as numbers.
 const fsConstants: Partial<typeof constants> = constants;
@@ -156,5 +156,77 @@ export function writeFileAtomic(path: string, content: string, options: AtomicWr
         // The temp file is already gone; nothing is left to clean up.
       }
     }
+  }
+}
+
+const MAX_LOCK_BYTES = 4096;
+
+export interface LockMeta {
+  pid?: number;
+  host?: string;
+  createdAt?: number;
+  nonce?: string;
+}
+
+/** True when `pid` refers to a running process (treats `EPERM` as alive on POSIX/Windows). */
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return errorCode(err) === "EPERM";
+  }
+}
+
+/** Reads up to `maxBytes` of a regular UTF-8 file (optionally refusing symlinks); returns `undefined` on any failure. */
+export function readBoundedUtf8(filePath: string, maxBytes: number, refuseSymlink = false): string | undefined {
+  try {
+    if (refuseSymlink && tryLstat(filePath)?.isSymbolicLink() === true) {
+      return undefined;
+    }
+    const flags = constants.O_RDONLY | O_NONBLOCK_SAFE | (refuseSymlink ? O_NOFOLLOW_SAFE : 0);
+    const fd = openSync(filePath, flags);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > maxBytes) {
+        return undefined;
+      }
+      const buf = Buffer.allocUnsafe(maxBytes + 1);
+      let offset = 0;
+      while (offset < buf.length) {
+        const count = readSync(fd, buf, offset, buf.length - offset, null);
+        if (count === 0) {
+          break;
+        }
+        offset += count;
+      }
+      return offset > maxBytes ? undefined : buf.subarray(0, offset).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads JSON lockfile metadata without following symlinks; returns `null` when missing, non-file, or malformed. */
+export function readLockMeta(lockPath: string): LockMeta | null {
+  const raw = readBoundedUtf8(lockPath, MAX_LOCK_BYTES, true);
+  if (raw === undefined || raw.length === 0) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObject(parsed)) {
+      return null;
+    }
+    return {
+      ...(typeof parsed["pid"] === "number" ? { pid: parsed["pid"] } : {}),
+      ...(typeof parsed["host"] === "string" ? { host: parsed["host"] } : {}),
+      ...(typeof parsed["createdAt"] === "number" ? { createdAt: parsed["createdAt"] } : {}),
+      ...(typeof parsed["nonce"] === "string" ? { nonce: parsed["nonce"] } : {}),
+    };
+  } catch {
+    return null;
   }
 }

@@ -1,4 +1,5 @@
 import type { ApiClient, ApiClientOptions } from "./client.js";
+import type { SelfUpdateRuntime } from "./self-update/run.js";
 import type { JsonObject } from "./util.js";
 
 export type InputStream = NodeJS.ReadableStream & { isTTY?: boolean };
@@ -23,6 +24,8 @@ export interface RuntimeIO {
   clientOptions?: ApiClientOptions;
   /** Test seam: how `--wait-live` or retry loops sleep. */
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Test seam: overrides for automatic and manual self-update runtime dependencies. */
+  selfUpdate?: Partial<SelfUpdateRuntime>;
 }
 
 export type OptionValue = string | boolean | readonly (string | boolean)[] | undefined;

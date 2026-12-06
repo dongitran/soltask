@@ -76,7 +76,7 @@ export type SessionAuth = CookieSessionAuth | BearerSessionAuth;
 /**
  * Hides credentials, query parameters, and fragments a person may have typed into a URL before the URL is echoed.
  */
-function redactUrl(raw: string): string {
+export function redactUrl(raw: string): string {
   const clean = oneLine(raw);
   const schemeSep = clean.indexOf("://");
   let authStart = 0;

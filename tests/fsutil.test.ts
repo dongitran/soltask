@@ -3,7 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CliError, EXIT_VALIDATION } from "../src/errors.js";
-import { readUtf8File, readUtf8FileWithStat, tryLstat, writeFileAtomic } from "../src/fsutil.js";
+import {
+  isProcessAlive,
+  readLockMeta,
+  readUtf8File,
+  readUtf8FileWithStat,
+  tryLstat,
+  writeFileAtomic,
+} from "../src/fsutil.js";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -98,5 +105,37 @@ describe("fsutil", () => {
     const link = join(dir, "sym.json");
     symlinkSync(target, link);
     expect(() => writeFileAtomic(link, "{}", { fileMode: 0o600, refuseSymlink: true, label: "config" })).toThrow(/symbolic link/);
+  });
+
+  it("checks process liveness and reads lock metadata safely", () => {
+    const dir = tempDir();
+    expect(isProcessAlive(process.pid)).toBe(true);
+    expect(isProcessAlive(999_999_999)).toBe(false);
+
+    const lockPath = join(dir, "app.lock");
+    expect(readLockMeta(lockPath)).toBeNull();
+
+    writeFileSync(lockPath, "");
+    expect(readLockMeta(lockPath)).toBeNull();
+
+    writeFileSync(lockPath, "not-json");
+    expect(readLockMeta(lockPath)).toBeNull();
+
+    writeFileSync(lockPath, "[]");
+    expect(readLockMeta(lockPath)).toBeNull();
+
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, host: "test-host", createdAt: 1234, nonce: "abc", extra: true }),
+    );
+    expect(readLockMeta(lockPath)).toEqual({ pid: process.pid, host: "test-host", createdAt: 1234, nonce: "abc" });
+
+    // Non-regular file (directory) and symlink return null.
+    expect(readLockMeta(dir)).toBeNull();
+    const link = join(dir, "link.lock");
+    symlinkSync(lockPath, link);
+    if (process.platform !== "win32") {
+      expect(readLockMeta(link)).toBeNull();
+    }
   });
 });

@@ -2,6 +2,7 @@ import { hostname } from "node:os";
 import { parseArgs } from "node:util";
 import { ApiClient, type ApiClientOptions } from "./client.js";
 import { buildRegistry } from "./commands/index.js";
+import { selfUpdateRuntimeFor } from "./commands/self-update.js";
 import {
   ENV_COMMUNITY,
   ENV_CONFIG,
@@ -31,6 +32,8 @@ import type {
 } from "./context.js";
 import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from "./errors.js";
 import { emitJson, emitJsonLine, errOut, out, withOutputSinks, type TextSink } from "./output.js";
+import { SELF_UPDATE_COMMAND } from "./self-update/policy.js";
+import { runSelfUpdate } from "./self-update/run.js";
 import { errorCode, errorMessage, nonEmptyString, oneLine, stripControls, type JsonObject } from "./util.js";
 import { PROGRAM, VERSION } from "./version.js";
 
@@ -589,7 +592,27 @@ async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> 
     if (parsed.positionals.length < min || parsed.positionals.length > max) {
       throw new CliError(`Usage: ${PROGRAM} ${spec.usage}`, { exitCode: EXIT_VALIDATION });
     }
-    return await spec.handler(makeContext(parsed, io));
+    const ctx = makeContext(parsed, io);
+    const commandPath = parsed.path.map((step) => step.name).join(" ");
+    if (commandPath !== SELF_UPDATE_COMMAND) {
+      try {
+        const outcome = await runSelfUpdate(
+          {
+            configPath: ctx.configPath,
+            cwd: io.cwd,
+            commandPath,
+            dryRun: parsed.global.dryRun,
+          },
+          selfUpdateRuntimeFor(io, argv),
+        );
+        if (outcome.kind === "updated" && outcome.exitCode !== undefined) {
+          return outcome.exitCode;
+        }
+      } catch {
+        // Fail open: an unexpected updater fault must never block normal CLI commands.
+      }
+    }
+    return await spec.handler(ctx);
   } catch (err) {
     return reportError(err, json, jsonl, io);
   }

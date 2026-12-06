@@ -1,6 +1,6 @@
 {
   "name": "soltask",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Zero-dependency CLI for task board management, workflow automation, and realtime monitoring",
   "type": "module",
   "bin": {

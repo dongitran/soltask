@@ -144,7 +144,7 @@ describe("documentation", () => {
     expect(text).toContain("soltask-neutrality");
   });
 
-  it("documents session custody, origin binding, and zero nsec persistence in SECURITY.md", () => {
+  it("documents session custody, origin binding, zero nsec persistence, and automatic updates in SECURITY.md", () => {
     const text = read("SECURITY.md");
     expect(text).toContain("SOLTASK_COOKIE");
     expect(text).toContain("SOLTASK_UNLOCK_KEY");
@@ -152,6 +152,8 @@ describe("documentation", () => {
     expect(text).toContain("Origin binding");
     expect(text).toContain("Zero `nsec` persistence");
     expect(text).toContain("No-redirect policy");
+    expect(text).toContain("Automatic updates");
+    expect(text).toContain("--ignore-scripts");
   });
 
   it("documents every top-level command and subcommand from buildRegistry() in README.md", () => {
@@ -212,10 +214,17 @@ describe("documentation", () => {
       "SOLTASK_NSEC",
       "SOLTASK_SSE_IDLE_MS",
       "SOLTASK_DEBUG",
+      "SOLTASK_AUTO_UPDATE",
+      "SOLTASK_UPDATE_INTERVAL_MINUTES",
+      "SOLTASK_NPM_REGISTRY",
+      "SOLTASK_UPDATE_DEBUG",
+      "SOLTASK_SELF_UPDATE_REEXEC",
     ]) {
       expect(readme, `README.md must document env var ${envVar}`).toContain(envVar);
     }
 
+    expect(readme).toContain("self-update");
+    expect(readme).toContain("self-update --check");
     expect(readme).toContain("CONTRIBUTING.md");
     expect(readme).toContain("SECURITY.md");
   });

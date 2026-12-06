@@ -127,6 +127,11 @@ soltask [global options] <command> [command options]
 | `SOLTASK_NSEC` | Fallback Nostr secret key for `login` when no `--nsec-*` flag is provided. |
 | `SOLTASK_SSE_IDLE_MS` | SSE read-idle watchdog timeout in milliseconds (default `60000`; reset on every chunk including keepalives; triggers reconnect and reconciliation on silent stalls). |
 | `SOLTASK_DEBUG` | When set to a non-empty value, prints stack traces to stderr on unexpected runtime errors. |
+| `SOLTASK_AUTO_UPDATE` | Automatic update policy: `on` (default for writable global installs), `notify` (stderr notice only), or `off` (disable). |
+| `SOLTASK_UPDATE_INTERVAL_MINUTES` | Minutes between automatic registry checks (default `60`; `0` checks every run). |
+| `SOLTASK_NPM_REGISTRY` | Override npm registry base URL (`https://`, or loopback `http://`; defaults to `npm_config_registry`, user `$HOME/.npmrc`, then `https://registry.npmjs.org`). |
+| `SOLTASK_UPDATE_DEBUG` | When truthy, logs `[self-update]` diagnostics to stderr. |
+| `SOLTASK_SELF_UPDATE_REEXEC` | Internal re-exec guard set to `1` after an automatic upgrade to prevent update loops. |
 
 ---
 
@@ -326,6 +331,20 @@ soltask resolve TM-1
 soltask cancel TM-2 --reason "Superseded by TM-5."
 ```
 
+### Updates & Self-Update
+
+Globally installed `soltask` binaries (`npm`, `pnpm`, `yarn`, `bun`, or `volta`) automatically check for a newer stable release at most once every 60 minutes before running normal commands, upgrade with `--ignore-scripts`, and re-execute the requested command. Update notices and debug output go strictly to stderr so `--json`/`--jsonl` stdout stays clean. Automatic updates are skipped on `--help`, `--version`, `--dry-run`, `self-update`, `CI`, `NO_UPDATE_NOTIFIER`, `NODE_ENV=test`, `VITEST`, local checkouts, `npx`/`dlx`, and when `SOLTASK_AUTO_UPDATE=off`. State and lock files live under `<config-dir>/updates/` (`~/.config/soltask/updates/soltask.json` on POSIX; `%APPDATA%\soltask\updates\soltask.json` on Windows) and are never created when disabled or in `--check`/`--dry-run` mode.
+
+| Command | Usage | Key Options |
+| --- | --- | --- |
+| `self-update` | `soltask self-update [--check]` | `--check` inspects installed vs latest version and install location without writing state or upgrading; supports `--dry-run`, `--json`, and `--config`. Exits `0` on success/up-to-date/skipped and `1` on check or install failure. |
+
+```sh
+soltask self-update --check --json
+soltask self-update --dry-run
+soltask self-update
+```
+
 ---
 
 ## Exit Codes
@@ -335,7 +354,7 @@ Every command returns a deterministic exit code so scripts can branch reliably w
 | Code | Meaning | Typical Causes |
 | --- | --- | --- |
 | `0` | Success | Command completed, `--dry-run` preflight passed, `--help`/`--version` printed, or timed `watch` tail finished. |
-| `1` | Runtime / network / server error | Network failure, timeout, HTTP `404`/`5xx`, config read/write/symlink refusal, or `doctor` health check failure. |
+| `1` | Runtime / network / server error | Network failure, timeout, HTTP `404`/`5xx`, config read/write/symlink refusal, `doctor` health check failure, or `self-update` check/install failure. |
 | `2` | Validation / usage error | Unknown command or option, invalid flag combination or choice, HTTP `400`/`422`, ambiguous reference, or task preflight blockers. |
 | `3` | Authentication error | Missing/expired/invalid credentials (HTTP `401`/`403`), missing server URL, or origin mismatch with saved config. |
 | `4` | Conflict / state guard | HTTP `409`/`428`, no open approval card, active quota-lock window on `retry` without `--force`, pending-delivery draft edit/delete, or task already `done`/`canceled`. |

@@ -5,6 +5,7 @@ import { PassThrough, Writable } from "node:stream";
 import type { ApiClientOptions } from "../../src/client.js";
 import { runCli } from "../../src/cli.js";
 import type { InputStream } from "../../src/context.js";
+import type { SelfUpdateRuntime } from "../../src/self-update/run.js";
 import { TEST_NSEC, type FakeServer } from "./fake-server.js";
 
 export class CaptureStream extends Writable {
@@ -50,6 +51,7 @@ export interface RunOptions {
   nodeVersion?: string;
   clientOptions?: ApiClientOptions;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  selfUpdate?: Partial<SelfUpdateRuntime>;
   cwd?: string;
 }
 
@@ -76,6 +78,7 @@ export async function run(argv: string[], sandbox: Sandbox, options: RunOptions 
     nodeVersion: options.nodeVersion ?? process.versions.node,
     ...(options.clientOptions === undefined ? {} : { clientOptions: options.clientOptions }),
     ...(options.sleepFn === undefined ? {} : { sleepFn: options.sleepFn }),
+    ...(options.selfUpdate === undefined ? {} : { selfUpdate: options.selfUpdate }),
   });
   return { code, stdout: stdout.text(), stderr: stderr.text() };
 }

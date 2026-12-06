@@ -1,3 +1,399 @@
 # soltask
 
-Zero-dependency CLI for task board management, workflow automation, and realtime monitoring.
+Zero-dependency Node.js (`>=22`) TypeScript CLI for task board management, workflow automation, and realtime Server-Sent Events (SSE) monitoring.
+
+`soltask` provides 100% parity with the task-board web UI while staying fast, scriptable, and predictable:
+
+- **Zero runtime dependencies** — uses only Node.js `>=22` built-ins (`fetch`, `node:util`, `node:fs`, `node:crypto`, `node:os`, `node:path`, `node:async_hooks`).
+- **Direct, non-interactive execution** — mutating commands (`approve`, `reject`, `cancel`, `draft delete`, etc.) run immediately with no `y/n` confirmation prompts, making them safe for shell scripts and CI jobs. Pass `--dry-run` to preview any action without modifying server state.
+- **Machine-readable output** — every command supports `--json` (and `watch` supports `--jsonl`), with deterministic exit codes (`0`..`5`) for automated workflows.
+- **Hardened session custody** — Nostr secret keys (`nsec`) are never written to disk or printed; only the server-issued session cookie and unlock key (`X-Task-Board-Key`) are stored with strict POSIX permissions (`0600` in a `0700` directory) and origin binding.
+
+---
+
+## Requirements & Installation
+
+- **Node.js `>=22`** (uses native `fetch`, `parseArgs`, and ESM).
+
+### Install from npm
+
+```sh
+# Install globally
+npm install -g soltask
+
+# Or run on demand without global installation
+npx soltask --help
+```
+
+### Build from source
+
+```sh
+git clone https://github.com/dongitran/soltask.git
+cd soltask
+npm ci --ignore-scripts
+npm run build
+node dist/index.js --version
+```
+
+---
+
+## Authentication & Security Model
+
+### Signing in
+
+`soltask login` exchanges a Nostr secret key (`nsec`) once against `POST /api/session` and stores only the server-issued session cookie and unlock key (`X-Task-Board-Key`). Prefer `--nsec-stdin` or `--nsec-file` so the key never appears in process argument listings:
+
+```sh
+# Recommended: pipe key on stdin
+printf '%s\n' "$SOLTASK_NSEC" | soltask login --server https://board.example.com --nsec-stdin
+
+# Read key from a local file with restricted permissions
+soltask login --server https://board.example.com --nsec-file ./nsec.key
+
+# Pass directly via flag or SOLTASK_NSEC environment variable
+soltask login --server https://board.example.com --nsec "<nsec>"
+SOLTASK_NSEC="<nsec>" soltask login --server https://board.example.com
+
+# Local development server on loopback
+printf '%s\n' "$SOLTASK_NSEC" | soltask login --server http://127.0.0.1:8950 --nsec-stdin
+```
+
+### Checking session & sync health
+
+```sh
+# Verify active identity, pubkey, and community roles
+soltask whoami
+
+# Check Node version, config permissions, server URL, session validity, and community sync
+soltask doctor --wait-live
+
+# End session on the server and clear saved local credentials
+soltask logout
+
+# Clear only the saved local config without contacting the server
+soltask logout --local
+```
+
+### Security guarantees
+
+- **Zero `nsec` persistence:** `nsec` is read once during `login`, sent over `POST /api/session`, and never saved to config, printed to stdout/stderr, or echoed in errors.
+- **Restricted config storage (`0600` / `0700`):** Saved sessions are written atomically with mode `0600` inside a `0700` directory (`$XDG_CONFIG_HOME/soltask/config.json` or `~/.config/soltask/config.json` on POSIX; `%APPDATA%\soltask\config.json` on Windows). Symlinks on the config file or its parent directory are refused.
+- **Automatic cookie rotation:** When the server rotates the session cookie via `Set-Cookie`, `soltask` atomically persists the renewed cookie in place.
+- **Origin binding:** Saved session credentials are bound to the exact `[scheme, host, port]` origin that issued them and are never sent to a different `--server` or `SOLTASK_SERVER` origin.
+- **No-redirect policy & bounded reads:** `soltask` uses `redirect: "manual"` and refuses HTTP redirects so credentials cannot leak across origins. Browser `Origin` and `Sec-Fetch-*` headers are never sent, requests enforce timeouts, and response reads are size-capped.
+- **Cleartext HTTP warning:** Targeting a non-loopback `http://` server emits a warning to stderr; always prefer HTTPS outside loopback (`127.0.0.1`, `localhost`, `[::1]`).
+- **Environment credential overrides:** For CI or ephemeral runs without a config file, supply either `SOLTASK_COOKIE` (`name=value`) together with `SOLTASK_UNLOCK_KEY`, or `SOLTASK_TOKEN` (Bearer mode). Explicit environment credentials are not origin-bound and apply to whichever `--server` or `SOLTASK_SERVER` the command targets.
+
+```sh
+export SOLTASK_SERVER="https://board.example.com"
+export SOLTASK_COOKIE="task_board_session=<session-id>"
+export SOLTASK_UNLOCK_KEY="<unlock-key>"
+soltask overview --json
+```
+
+See [SECURITY.md](SECURITY.md) for the complete security policy and vulnerability reporting process.
+
+---
+
+## Global Options & Environment Variables
+
+Global options are accepted either before or after the command name:
+
+```sh
+soltask [global options] <command> [command options]
+```
+
+| Option | Short | Description |
+| --- | --- | --- |
+| `--server URL` | | Server base URL (precedence: `--server` > `SOLTASK_SERVER` > saved config). |
+| `--config PATH` | | Config file path (precedence: `--config` > `SOLTASK_CONFIG` > platform default). |
+| `--community ID` | `-c` | Target community ID (precedence: `--community` > `SOLTASK_COMMUNITY` > saved config). |
+| `--json` | | Emit machine-readable JSON (or JSONL for `watch`) on stdout. |
+| `--dry-run` | | Preview request payloads and preflight checks without modifying server state. |
+| `--wait-live` | | Poll cold/connecting communities until they report `live` before returning status or data. |
+| `--version` | `-V` | Print the CLI version and exit (`0`). |
+| `--help` | `-h` | Show general or command-specific help and exit (`0`). |
+
+### Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `SOLTASK_SERVER` | Default server base URL (e.g. `https://board.example.com`). |
+| `SOLTASK_CONFIG` | Override config file path (defaults to `$XDG_CONFIG_HOME/soltask/config.json` or `~/.config/soltask/config.json`; `%APPDATA%\soltask\config.json` on Windows). |
+| `SOLTASK_COMMUNITY` | Default community ID (e.g. `team` or `ops`). |
+| `SOLTASK_COOKIE` | Explicit session cookie (`name=value`); must be paired with `SOLTASK_UNLOCK_KEY`. |
+| `SOLTASK_UNLOCK_KEY` | Explicit `X-Task-Board-Key` unlock key paired with `SOLTASK_COOKIE`. |
+| `SOLTASK_TOKEN` | Optional Bearer token credential override when cookie + unlock env vars are unset. |
+| `SOLTASK_NSEC` | Fallback Nostr secret key for `login` when no `--nsec-*` flag is provided. |
+| `SOLTASK_DEBUG` | When set to a non-empty value, prints stack traces to stderr on unexpected runtime errors. |
+
+---
+
+## Command Reference
+
+Run `soltask help [command]` or `soltask <command> --help` to inspect options for any command.
+
+### Authentication & Diagnostics
+
+`auth` groups all session and diagnostic subcommands, and each subcommand is also available as a top-level alias (`login`, `logout`, `whoami`, `doctor`).
+
+| Command | Usage | Key Options |
+| --- | --- | --- |
+| `auth` | `soltask auth <login\|logout\|whoami\|doctor>` | Subcommand group for authentication and diagnostics. |
+| `login` (`auth login`) | `soltask login [--nsec-stdin \| --nsec-file PATH \| --nsec VALUE]` | `--nsec-stdin`, `--nsec-file PATH`, `--nsec VALUE`; supports `--dry-run`, `--json`. |
+| `logout` (`auth logout`) | `soltask logout [--local]` | `--local` (clear local config without calling `DELETE /api/session`); supports `--dry-run`, `--json`. |
+| `whoami` (`auth whoami`) | `soltask whoami` | Shows signed-in name, pubkey, server, and community roles. |
+| `doctor` (`auth doctor`) | `soltask doctor [--wait-live]` | Checks Node version, config permissions, server URL, session auth, protocol version, and community sync health. |
+
+```sh
+soltask auth login --server https://board.example.com --nsec-stdin < ./nsec.key
+soltask auth whoami --json
+soltask auth doctor --wait-live
+soltask auth logout --local
+```
+
+### Discovery & Inspection
+
+| Command | Usage | Key Options |
+| --- | --- | --- |
+| `communities` | `soltask communities [--channels]` | `--channels` (include per-channel visibility and startable entry agents). |
+| `overview` | `soltask overview` | Shows backlog, queued, working, needs, for-me, shipping, done, and total counts per community (and `TOTAL` across communities). |
+| `templates` | `soltask templates [TEMPLATE_ID] [--all] [--check]` | Offline by default. `--all` includes internal templates (`requirement`, `fixrun`, `discovery`) and blurbs/outcomes; `--check` checks availability against server channels. |
+| `list` | `soltask list [options]` | `--col COLS` (repeatable/CSV: `backlog`, `queued`, `working`, `needs`, `shipping`, `done`, `canceled`, `open`), `--channel SELECTOR` (ID or `#slug`), `--template ID`, `--reason TYPE`, `--priority LEVEL` (`low`, `normal`, `high`, `urgent`), `--label LABEL` (all specified labels must match), `--q TEXT`, `--mine`, `--for-me`, `--compact`, `--limit N`, `--sort FIELD` (`last` default, `since`, `priority`, `key`). |
+| `inbox` | `soltask inbox [--for-me] [--compact] [--limit N]` | Lists `needs` tasks grouped into **For you** and **Waiting on others**, sorted oldest-first with suggested next commands. `--for-me` shows only items waiting on you; `--compact` omits the `NEXT` column. |
+| `show` | `soltask show <TASK_REF> [--tail N] [--full] [--raw]` | Resolves by task key (`TM-1`), full 64-hex root ID, or unique `>=8`-char hex prefix. `--tail N` limits to the last `N` events; `--full` disables event body truncation; `--raw` includes raw Nostr event fields (`id`, `kind`, `tags`, `sig`). |
+| `agents` | `soltask agents [--status S] [--channel C] [--kind K] [--q TEXT]` | Lists agents with live status (`down`, `working`, `idle`, `away`, `key`), channel membership, active tasks, and last checked revision. |
+| `activity` | `soltask activity [--limit N]` | Shows recent thread activity merged chronologically across one or all communities (`--limit` default `30`, max `200`). |
+
+```sh
+soltask communities --channels
+soltask overview --wait-live
+soltask templates brainstorm --check
+soltask list -c team --col open --priority high,urgent --sort priority
+soltask inbox --for-me
+soltask show TM-1 --tail 10 --full
+soltask agents -c team --status idle,working --channel brainstorm
+soltask activity --limit 20
+```
+
+### Realtime Streaming
+
+#### `watch`
+
+```sh
+soltask watch [TASK_REF] [--until CONDITIONS] [--col COLS] [--timeout SEC] [--jsonl] [--include-typing]
+```
+
+Streams realtime SSE updates from `GET /api/stream` with automatic reconnect and exponential backoff on transient failures.
+
+- `TASK_REF` (optional): Scope stream to one task (by key, root, or prefix). When combined with `--until`, `watch` checks the task's current state first and exits `0` immediately without opening a stream if the condition already holds.
+- `--until CONDITIONS` (repeatable/CSV): Exit `0` as soon as a task matches any condition:
+  - Column name or `col:<name>` (`backlog`, `queued`, `working`, `needs`, `shipping`, `done`, `canceled`)
+  - Reason type or `reason:<type>` (`approve`, `answer`, `publish`, `decide`, `nudge`, `retry`, `unblock`)
+  - `for-me` (task is waiting on you)
+  - `stage:<id>` (e.g. `stage:card`, `stage:review`)
+- `--col COLS` (repeatable/CSV): Filter displayed task updates by column (including `open`).
+- `--timeout SEC`: Stop after `SEC` seconds. Exits `0` for plain streaming tails (no `--until`), or exits `5` when `--until` did not match before the deadline.
+- `--jsonl` (or `--json`): Emit newline-delimited JSON event frames (`status`, `task`, `typing`, `stopped`, `timeout`).
+- `--include-typing`: Include typing indicator events (omitted by default).
+
+If a watched target task moves to `canceled` while waiting on `--until` (and `canceled` is not in `--until`), `watch` prints the update and exits `5`.
+
+```sh
+# Wait for a task to need approval or finish, emitting JSONL frames
+soltask watch TM-1 --until approve,done --timeout 300 --jsonl
+
+# Tail all open updates in the team community for 60 seconds
+soltask watch -c team --col open --timeout 60
+
+# Include typing indicators while debugging a live thread
+soltask watch TM-1 --include-typing --timeout 30
+```
+
+### Backlog Drafts
+
+Manage local-backlog drafts stored on the server before promoting them into live tasks.
+
+| Subcommand | Usage | Key Options |
+| --- | --- | --- |
+| `draft list` | `soltask draft list [--q TEXT] [--all]` | `--q TEXT` filters ID, community, or body; `--all` ignores configured default community. |
+| `draft show` | `soltask draft show <DRAFT_ID>` | Accepts full 16-char ID or unique `>=6`-char prefix. |
+| `draft create` | `soltask draft create [--title TEXT] [--body TEXT \| --body-file PATH \| --body-stdin] [--id ID]` | `--id` sets an explicit 16-char base64url ID; supports `--dry-run`. |
+| `draft update` | `soltask draft update <DRAFT_ID> [--title TEXT] [--body TEXT \| --body-file PATH \| --body-stdin] [--replace]` | `--replace` overwrites the entire markdown body verbatim; refuses drafts pending delivery (`exit 4`); supports `--dry-run`. |
+| `draft delete` | `soltask draft delete <DRAFT_ID>` | Deletes directly without prompting; refuses drafts pending delivery (`exit 4`); supports `--dry-run`. |
+| `draft send` | `soltask draft send <DRAFT_ID> [--kind K] [--channel C] [--entry A] [--priority P] [--labels L] [--label L] [--force]` | Runs full task preflight, creates the task (removing the draft), and optionally applies initial priority/labels. `--force` bypasses soft blockers such as an offline entry agent; supports `--dry-run`. |
+| `draft retry` | `soltask draft retry <DRAFT_ID>` | Retries sending a draft stuck in pending-delivery state (`exit 4` if not pending delivery); supports `--dry-run`. |
+
+```sh
+soltask draft create -c team --title "Cache invalidation plan" --body-file ./proposal.md
+soltask draft list -c team
+soltask draft show draft_0000000001
+soltask draft update draft_0000000001 --title "Cache invalidation RFC"
+soltask draft send draft_0000000001 --kind brainstorm --priority high --label backend --label rfc
+soltask draft retry draft_0000000002
+soltask draft delete draft_0000000003
+```
+
+### Task Metadata
+
+#### `meta`
+
+```sh
+soltask meta <TASK_REF> [--priority P] [--labels L | --clear-labels | --add-label L | --remove-label L]
+```
+
+Reads a task's priority and labels when called with no update flags, or updates them via `PUT /api/tasks/:community/:root/meta`:
+
+- `--priority P`: One of `low`, `normal`, `high`, `urgent`.
+- `--labels L` (repeatable/CSV): Replace all labels (up to 10 labels, max 40 chars each).
+- `--clear-labels`: Remove all labels.
+- `--add-label L` (repeatable/CSV): Append labels to the existing list (cannot combine with `--labels` or `--clear-labels`).
+- `--remove-label L` (repeatable/CSV): Remove matching labels from the existing list (cannot combine with `--labels` or `--clear-labels`).
+
+```sh
+# Inspect current metadata
+soltask meta TM-1
+
+# Set priority and add/remove labels incrementally
+soltask meta TM-1 --priority urgent --add-label release --remove-label wip
+
+# Replace all labels or clear them
+soltask meta TM-1 --labels backend,security
+soltask meta TM-1 --clear-labels
+```
+
+### Task Creation & Workflow Actions
+
+All action commands support `--dry-run` and `--json`. Commands that accept body, text, or reason content support mutually exclusive inline (`--body` / `--text` / `--reason`), file (`*-file PATH`), and stdin (`*-stdin`) sources.
+
+| Command | Usage | Key Options & Notes |
+| --- | --- | --- |
+| `create` | `soltask create [--title TEXT] [--body TEXT \| --body-file PATH \| --body-stdin] [--kind K] [--channel C] [--entry A] [--priority P] [--labels L] [--label L] [--draft-id ID] [--force]` | `--kind`: `brainstorm`, `canon`, `hackathons`, `implementation`, `bug`, `ask`. Runs preflight checks (channel/entry resolution, hackathon drafter mention `@BA Agent` or `@Tech Agent`, offline agent guard) before creating the task, optionally applying priority/labels and deleting `--draft-id`. |
+| `reply` | `soltask reply <TASK_REF> (--text TEXT \| --text-file PATH \| --text-stdin) [--mention AGENT]... [--parent EVENT_ID] [--answer]` | Posts a message to a task thread. `--mention` accepts agent IDs, display names, or 64-hex pubkeys (repeatable/CSV, max 50); `--parent` sets a 64-hex parent event ID; `--answer` formats as an `@Agent` response to the task's open reason. |
+| `answer` | `soltask answer <TASK_REF> (--text TEXT \| --text-file PATH \| --text-stdin) [--to AGENT]` | Answers an agent question (`reason=answer`), mentioning the asking agent. Pass `--to AGENT` to override when no open `answer` reason exists (otherwise exits `4`). |
+| `approve` | `soltask approve <TASK_REF> [--card EVENT_ID]` | Approves the task's open approval card immediately (no prompt). Auto-detects `cardId` from the open `approve` reason or accepts `--card EVENT_ID` (64-hex). Exits `4` if no open card exists. |
+| `reject` | `soltask reject <TASK_REF> (--reason TEXT \| --reason-file PATH \| --reason-stdin) [--card EVENT_ID]` | Rejects an open approval card immediately with a required reason (max 2,000 chars). |
+| `publish` | `soltask publish <TASK_REF> [--change TEXT] [--to AGENT]` | Sends `@Agent publish` at the publish stage, or requests a revision with `--change TEXT`. Pass `--to AGENT` to override when no open `publish` reason exists. |
+| `decide` | `soltask decide <TASK_REF> <accepted\|rejected\|done> (--reason TEXT \| --reason-file PATH \| --reason-stdin)` | Records a discovery/proposal decision (`accepted`, `rejected`, or `done`) with a required reason (max 65,000 chars). |
+| `nudge` | `soltask nudge <TASK_REF> [--to AGENT] [--force]` | Nudges a stalled thread to continue (preserving quota-bypass wording when the open `nudge` reason includes `blocked`/`until`). Pass `--to AGENT` or `--force` (uses the template's stall nudge agent) when no open `nudge` reason exists. |
+| `retry` | `soltask retry <TASK_REF> [--to AGENT] [--force]` | Asks an agent to retry its last turn. Refuses with exit `4` if the task is within an active quota lock window unless `--force` is passed. |
+| `unblock` | `soltask unblock <TASK_REF> (--text TEXT \| --text-file PATH \| --text-stdin) [--to AGENT]` | Posts an unblock update mentioning the blocked agent (`reason=unblock`, or `--to AGENT`). |
+| `resolve` | `soltask resolve <TASK_REF> [--event EVENT_ID]` | Marks a task answer event as resolved (`✅` reaction). Automatically selects the newest agent reply event when `--event` is omitted. |
+| `cancel` | `soltask cancel <TASK_REF> [--reason TEXT \| --reason-file PATH \| --reason-stdin]` | Cancels an open task immediately (no prompt) with an optional reason. Exits `4` if the task is already `done` or `canceled`. |
+
+```sh
+# Create a brainstorm task directly
+soltask create -c team --kind brainstorm --title "Explore caching strategy" --body "Compare TTL vs event-driven invalidation." --priority high --label backend
+
+# Preview before creating
+soltask create -c team --kind hackathons --title "Ship retry queue" --body "Draft with @Tech Agent." --dry-run
+
+# Thread and gate actions
+soltask reply TM-1 --text "Added benchmark numbers." --mention brainstorm-lead
+soltask answer TM-1 --text "Use option B for regional failover."
+soltask approve TM-1
+soltask reject TM-1 --reason "Missing rollback plan in the diff."
+soltask publish TM-2
+soltask publish TM-2 --change "Update the alert threshold to 5 minutes."
+soltask decide TM-4 accepted --reason "Clear operational win with minimal risk."
+soltask nudge TM-1 --force
+soltask retry TM-1 --force
+soltask unblock TM-1 --text "Provisioned the staging credentials."
+soltask resolve TM-1
+soltask cancel TM-2 --reason "Superseded by TM-5."
+```
+
+---
+
+## Exit Codes
+
+Every command returns a deterministic exit code so scripts can branch reliably without scraping text:
+
+| Code | Meaning | Typical Causes |
+| --- | --- | --- |
+| `0` | Success | Command completed, `--dry-run` preflight passed, `--help`/`--version` printed, or timed `watch` tail finished. |
+| `1` | Runtime / network / server error | Network failure, timeout, HTTP `404`/`5xx`, config read/write/symlink refusal, or `doctor` health check failure. |
+| `2` | Validation / usage error | Unknown command or option, invalid flag combination or choice, HTTP `400`/`422`, ambiguous reference, or task preflight blockers. |
+| `3` | Authentication error | Missing/expired/invalid credentials (HTTP `401`/`403`), missing server URL, or origin mismatch with saved config. |
+| `4` | Conflict / state guard | HTTP `409`/`428`, no open approval card, active quota-lock window on `retry` without `--force`, pending-delivery draft edit/delete, or task already `done`/`canceled`. |
+| `5` | Watch stopped | `watch --until` timed out, received `SIGINT`/`SIGTERM`, or the watched target task was canceled while waiting for another condition. |
+
+When `--json` is passed on an error, `soltask` emits a structured JSON object on stdout containing `{ "ok": false, "error": "...", "message": "...", "exit_code": <N> }`.
+
+---
+
+## Automation Recipes
+
+### 1. Create a task, wait for approval, inspect, approve, and wait for completion
+
+```sh
+set -euo pipefail
+
+# Create task and extract key
+KEY=$(soltask create -c team --kind brainstorm \
+  --title "Evaluate session cache design" \
+  --body "Compare in-memory and shared store tradeoffs." \
+  --priority high --label backend --json | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(d.key);')
+
+# Wait until the task needs attention or finishes
+soltask watch "$KEY" --until needs,done --timeout 900 --jsonl
+
+# Inspect the last 5 thread events
+soltask show "$KEY" --tail 5 --json
+
+# Approve the open card directly and wait for completion
+soltask approve "$KEY" --json
+soltask watch "$KEY" --until done --timeout 600 --jsonl
+```
+
+### 2. Triage tasks waiting on you
+
+```sh
+# Print open items waiting on you as structured JSON
+soltask inbox --for-me --wait-live --json
+
+# Extract keys and suggested next commands
+soltask inbox --for-me --json | node -e '
+  const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  for (const item of data.for_me) {
+    console.log(`${item.key}\t${item.reason?.type ?? "-"}\t${item.next_command ?? "-"}`);
+  }
+'
+```
+
+### 3. Draft, refine, preflight, and promote from backlog
+
+```sh
+DRAFT_ID=$(soltask draft create -c team \
+  --title "Add health endpoint probe" \
+  --body-file ./notes.md --json | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).id)')
+
+soltask draft update "$DRAFT_ID" --title "Add readiness and liveness probes"
+
+# Verify preflight without sending
+soltask draft send "$DRAFT_ID" --kind brainstorm --priority high --label ops --dry-run
+
+# Promote to a live task with priority and labels
+soltask draft send "$DRAFT_ID" --kind brainstorm --priority high --label ops --json
+```
+
+---
+
+## Development, Verification & Security
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for ground rules, wire vocabulary conventions, and pull request expectations, and [SECURITY.md](SECURITY.md) for security policy and release verification details.
+
+Run the full local verification suite before opening a pull request:
+
+```sh
+npm run typecheck
+npm run lint
+npm run test:ci
+npm run verify:package
+npm run neutrality -- --structural-only --history
+npm run neutrality -- --tarball --structural-only
+```
+
+## License
+
+[MIT](LICENSE)

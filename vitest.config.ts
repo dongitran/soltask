@@ -8,7 +8,7 @@ export default defineConfig({
       provider: "v8",
       reporter: ["text", "json-summary"],
       include: ["src/**/*.ts"],
-      exclude: ["src/index.ts", "src/context.ts", "src/types.ts"],
+      exclude: ["src/index.ts", "src/postinstall.ts", "src/context.ts", "src/types.ts"],
       thresholds: {
         statements: 90,
         branches: 84,

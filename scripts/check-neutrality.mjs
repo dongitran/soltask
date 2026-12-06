@@ -55,6 +55,14 @@ const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage"]);
 const LOOPBACK_OR_BROADCAST = new Set(["0.0.0.0", "255.255.255.255"]);
 const BOT_AUTHOR_RE = /^dependabot\[bot\]$/i;
 
+// Pure-data runtime registry of global coding-agent skill directory names (source and compiled output only).
+// Attribution trailers, generated-by notices, home paths, path rules, and private denylist terms remain strictly enforced.
+export const SKILL_TARGET_REGISTRY_PATHS = new Set(["src/skills/targets.ts", "dist/skills/targets.js"]);
+
+function normalizeRegistryPath(path) {
+  return String(path).replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
 // Names of AI tools and the co-author trailer are assembled from fragments so that this file does not contain
 // the very words it forbids everywhere else.
 const joined = (parts) => parts.join("");
@@ -62,6 +70,7 @@ const AI_NAMES = [
   ["cla", "ude"], ["anthro", "pic"], ["co", "dex"], ["anti", "gravity"], ["gem", "ini"], ["co", "pilot"],
   ["chat", "gpt"], ["open", "ai"], ["deep", "seek"], ["wind", "surf"], ["a", "gy"],
 ].map(joined);
+const AI_NAME_SET = new Set(AI_NAMES);
 const AI_NAME_RE = new RegExp(`\\b(?:${AI_NAMES.join("|")})\\b`, "i");
 const AI_TRAILER_RE = new RegExp(`${["co", "authored", "by"].join("-")}\\s*:`, "i");
 const AI_GENERATED_RE = /\bgenerated\s+(?:with|by)\s+(?:\[|<|(?:an?\s+)?(?:ai|llm)\b)/i;
@@ -185,12 +194,14 @@ function hasLetterAndDigit(text) {
   return /[A-Za-z]/.test(text) && /\d/.test(text);
 }
 
-function aiMentioned(content) {
+function aiMentioned(content, { allowAiToolNames = false } = {}) {
   // Once with invisible characters removed (a name split by a zero-width joiner) and once with them as spaces
   // (a name glued to a word before it by one).
   const dropped = fold(content);
   const spaced = content.normalize("NFKC").replace(INVISIBLE_RE, " ");
-  return [dropped, spaced].some((text) => AI_NAME_RE.test(text) || AI_TRAILER_RE.test(text) || AI_GENERATED_RE.test(text));
+  return [dropped, spaced].some(
+    (text) => (!allowAiToolNames && AI_NAME_RE.test(text)) || AI_TRAILER_RE.test(text) || AI_GENERATED_RE.test(text),
+  );
 }
 
 function inside(index, ranges) {
@@ -198,7 +209,7 @@ function inside(index, ranges) {
 }
 
 /** Structural rules over one text; `path` and line numbers are for reporting only. */
-export function scanText(text, path) {
+export function scanText(text, path, { allowAiToolNames = false } = {}) {
   const findings = [];
   const lines = text.split(/\r\n|\n|\r/);
   lines.forEach((content, index) => {
@@ -283,8 +294,15 @@ export function scanText(text, path) {
     for (const token of tokens) {
       findings.push(finding("token-like", path, line, token));
     }
-    if (aiMentioned(content)) {
-      findings.push(finding("ai-attribution", path, line, "AI tool name or co-author trailer"));
+    if (aiMentioned(content, { allowAiToolNames })) {
+      findings.push(
+        finding(
+          "ai-attribution",
+          path,
+          line,
+          allowAiToolNames ? "AI co-author trailer or generated-by notice" : "AI tool name or co-author trailer",
+        ),
+      );
     }
   });
   return findings;
@@ -402,12 +420,12 @@ const foldLower = (text) => fold(text).toLowerCase();
  * Denylist matches in one text: the entry's number (never its words) and the line. Each entry is reported once.
  * Matching ignores case, accents, invisible characters and full-width forms, on both sides.
  */
-export function scanDenylist(text, patterns, path) {
+export function scanDenylist(text, patterns, path, { skipAiToolNames = false } = {}) {
   const findings = [];
   const lines = String(text).split(/\r\n|\n|\r/).map(foldLower);
   patterns.forEach((pattern, entry) => {
     const folded = foldLower(pattern);
-    if (folded === "") {
+    if (folded === "" || (skipAiToolNames && AI_NAME_SET.has(folded))) {
       return;
     }
     const index = lines.findIndex((line) => line.includes(folded));
@@ -615,11 +633,16 @@ function scanFileSet(files, { patterns, structural }) {
       continue;
     }
     const text = withoutIgnoreLines(file.path, decoded);
+    const allowAiToolNames = !file.unsafe && SKILL_TARGET_REGISTRY_PATHS.has(normalizeRegistryPath(file.path));
     if (structural) {
-      findings.push(...(file.path.split("/").pop() === "package-lock.json" ? scanLockfile(text, shown) : scanText(text, shown)));
+      findings.push(
+        ...(file.path.split("/").pop() === "package-lock.json"
+          ? scanLockfile(text, shown)
+          : scanText(text, shown, { allowAiToolNames })),
+      );
     }
     if (patterns.length > 0) {
-      findings.push(...scanDenylist(text, patterns, shown));
+      findings.push(...scanDenylist(text, patterns, shown, { skipAiToolNames: allowAiToolNames }));
     }
   }
   return findings;
@@ -650,7 +673,8 @@ function historyFiles(root) {
       continue;
     }
     names.add(path);
-    if (!pathOf.has(newSha)) {
+    const isRegistry = SKILL_TARGET_REGISTRY_PATHS.has(normalizeRegistryPath(path));
+    if (!pathOf.has(newSha) || (!isRegistry && SKILL_TARGET_REGISTRY_PATHS.has(normalizeRegistryPath(pathOf.get(newSha))))) {
       pathOf.set(newSha, path);
     }
     if (newMode === "120000") {

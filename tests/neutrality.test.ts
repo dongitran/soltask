@@ -9,6 +9,7 @@ import {
   ALLOWED_EMAIL_DOMAINS,
   ALLOWED_EMAILS,
   ALLOWED_HOSTS,
+  SKILL_TARGET_REGISTRY_PATHS,
   decodeText,
   fold,
   isAiToolPath,
@@ -366,5 +367,118 @@ describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
     expect(quoteWindowsArg("C:\\dir with spaces\\pack")).toBe('"C:\\dir with spaces\\pack"');
     expect(quoteWindowsArg("C:\\Users\\%USER%\\pack")).toBe("C:\\Users\\^%USER^%\\pack");
     expect(quoteWindowsArg("C:\\my %TEMP%\\pack")).toBe('"C:\\my "^%"TEMP"^%"\\pack"');
+  });
+
+  it("exempts ONLY AI_NAME_RE for exact SKILL_TARGET_REGISTRY_PATHS across working tree, git history, and tarballs", () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    expect([...SKILL_TARGET_REGISTRY_PATHS].sort()).toEqual(["dist/skills/targets.js", "src/skills/targets.ts"]);
+
+    const toolWord = ai("cla", "ude");
+    const trailer = `${["Co", "Authored", "By"].join("-")}: Someone`;
+    const generated = `${["Gener", "ated"].join("")} by an AI assistant`;
+    const tildePath = ["~", `.${toolWord}`].join("/");
+
+    // scanText with allowAiToolNames permits tool words ONLY, still flagging trailers, generated notices, and tilde home paths
+    expect(scanText(`const dir = ".${toolWord}";\n`, "src/skills/targets.ts", { allowAiToolNames: true })).toEqual([]);
+    expect(scanText(trailer, "src/skills/targets.ts", { allowAiToolNames: true }).map((f) => f.rule)).toEqual(["ai-attribution"]);
+    expect(scanText(generated, "src/skills/targets.ts", { allowAiToolNames: true }).map((f) => f.rule)).toEqual(["ai-attribution"]);
+    expect(scanText(tildePath, "src/skills/targets.ts", { allowAiToolNames: true }).map((f) => f.rule)).toEqual(["home-path"]);
+
+    // Working tree + git history: src/skills/targets.ts passes AI_NAME_RE, sibling src/skills/sync.ts STILL fails
+    const repo = mkTempDir();
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "dongitran"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "thiendong.iuh@gmail.com"], { cwd: repo });
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "soltask-fixture", version: "0.0.1" }));
+    mkdirSync(join(repo, "src", "skills"), { recursive: true });
+    writeFileSync(join(repo, "src", "skills", "targets.ts"), `export const DIR = ".${toolWord}";\n`);
+    writeFileSync(join(repo, "src", "skills", "sync.ts"), "export const ok = true;\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "feat: add target registry"], { cwd: repo });
+    expect(main(["--structural-only", "--history"], {}, repo)).toBe(0);
+
+    // Denylist STILL enforced for non-AI_NAMES terms on src/skills/targets.ts, while exact AI_NAMES denylist entries
+    // pass ONLY on SKILL_TARGET_REGISTRY_PATHS and STILL fail on sibling files (src/skills/sync.ts, README.md, dist/cli.js)
+    const combinedDenylist = `${toolWord}\nforbidden-secret\n`;
+    expect(main(["--history"], { NEUTRALITY_DENYLIST: combinedDenylist }, repo)).toBe(0);
+    writeFileSync(join(repo, "src", "skills", "targets.ts"), `export const DIR = ".${toolWord}"; // forbidden-secret\n`);
+    expect(main([], { NEUTRALITY_DENYLIST: combinedDenylist }, repo)).toBe(1);
+    expect(scanDenylist(`.${toolWord}\nforbidden-secret\n`, [toolWord, "forbidden-secret"], "src/skills/targets.ts", { skipAiToolNames: true })).toEqual([
+      { rule: "denylist", path: "src/skills/targets.ts", line: 2, entry: 2 },
+    ]);
+
+    // Sibling README.md fails on AI_NAMES denylist entry even with structural rules disabled or enabled
+    writeFileSync(join(repo, "src", "skills", "targets.ts"), `export const DIR = ".${toolWord}";\n`);
+    writeFileSync(join(repo, "README.md"), `uses ${toolWord}\n`);
+    expect(main([], { NEUTRALITY_DENYLIST: `${toolWord}\n` }, repo)).toBe(1);
+    rmSync(join(repo, "README.md"));
+
+    // Attribution trailer STILL rejected inside src/skills/targets.ts
+    writeFileSync(join(repo, "src", "skills", "targets.ts"), `// ${trailer}\nexport const DIR = ".${toolWord}";\n`);
+    expect(main(["--structural-only"], {}, repo)).toBe(1);
+
+    // Restore clean targets.ts, add AI tool name to sibling src/skills/sync.ts -> MUST fail (structural + denylist)
+    writeFileSync(join(repo, "src", "skills", "targets.ts"), `export const DIR = ".${toolWord}";\n`);
+    writeFileSync(join(repo, "src", "skills", "sync.ts"), `export const bad = ".${toolWord}";\n`);
+    expect(main(["--structural-only"], {}, repo)).toBe(1);
+    expect(main([], { NEUTRALITY_DENYLIST: `${toolWord}\n` }, repo)).toBe(1);
+
+    // Identical blob copied outside registry in git history MUST NOT inherit the registry exemption
+    writeFileSync(join(repo, "src", "skills", "sync.ts"), `export const DIR = ".${toolWord}";\n`);
+    execFileSync("git", ["add", "src/skills/sync.ts"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "chore: copy blob"], { cwd: repo });
+    writeFileSync(join(repo, "src", "skills", "sync.ts"), "export const ok = true;\n");
+    execFileSync("git", ["add", "src/skills/sync.ts"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "chore: clean working tree"], { cwd: repo });
+    expect(main(["--structural-only"], {}, repo)).toBe(0);
+    expect(main(["--structural-only", "--history"], {}, repo)).toBe(1);
+    expect(main(["--history"], { NEUTRALITY_DENYLIST: `${toolWord}\n` }, repo)).toBe(1);
+
+    // Tarball scan: package/dist/skills/targets.js passes AI_NAME_RE & exact AI_NAMES denylist,
+    // still fails non-AI denylist, sibling dist/cli.js fails both, trailer in targets.js fails
+    const dir = mkTempDir();
+    writeFileSync(join(dir, "clean.txt"), "ok\n");
+    const tarDir = mkTempDir();
+
+    const okTgz = join(tarDir, "ok.tgz");
+    writeFileSync(
+      okTgz,
+      makeTarGz([
+        ["package/dist/skills/targets.js", `export const DIR = ".${toolWord}";\n`],
+        ["package/dist/cli.js", "export const ok = true;\n"],
+      ]),
+    );
+    expect(main(["--tarball-file", okTgz, "--structural-only"], {}, dir)).toBe(0);
+    expect(main(["--tarball-file", okTgz], { NEUTRALITY_DENYLIST: combinedDenylist }, dir)).toBe(0);
+
+    const denyBadTgz = join(tarDir, "deny-bad.tgz");
+    writeFileSync(
+      denyBadTgz,
+      makeTarGz([["package/dist/skills/targets.js", `export const DIR = ".${toolWord}"; // forbidden-secret\n`]]),
+    );
+    expect(main(["--tarball-file", denyBadTgz], { NEUTRALITY_DENYLIST: combinedDenylist }, dir)).toBe(1);
+
+    const siblingBadTgz = join(tarDir, "sibling-bad.tgz");
+    writeFileSync(
+      siblingBadTgz,
+      makeTarGz([
+        ["package/dist/skills/targets.js", `export const DIR = ".${toolWord}";\n`],
+        ["package/dist/cli.js", `export const bad = ".${toolWord}";\n`],
+      ]),
+    );
+    expect(main(["--tarball-file", siblingBadTgz, "--structural-only"], {}, dir)).toBe(1);
+    expect(main(["--tarball-file", siblingBadTgz], { NEUTRALITY_DENYLIST: `${toolWord}\n` }, dir)).toBe(1);
+
+    const trailerBadTgz = join(tarDir, "trailer-bad.tgz");
+    writeFileSync(
+      trailerBadTgz,
+      makeTarGz([["package/dist/skills/targets.js", `// ${trailer}\nexport const DIR = ".${toolWord}";\n`]]),
+    );
+    expect(main(["--tarball-file", trailerBadTgz, "--structural-only"], {}, dir)).toBe(1);
+
+    expect(logSpy).toHaveBeenCalled();
+    expect(errSpy).toHaveBeenCalled();
   });
 });

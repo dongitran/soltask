@@ -22,7 +22,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ALLOWED_PATHS = [
@@ -30,11 +30,26 @@ export const ALLOWED_PATHS = [
   /^dist\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?:\.d\.ts|\.js)$/,
   /^skills\/soltask\/SKILL\.md$/,
 ];
-export const REQUIRED_PATHS = ["LICENSE", "README.md", "package.json", "dist/index.js", "skills/soltask/SKILL.md"];
-export const LIMITS = { packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 };
+export const ALLOWED_POSTINSTALL = "node dist/postinstall.js";
+export const REQUIRED_PATHS = [
+  "LICENSE",
+  "README.md",
+  "package.json",
+  "dist/index.js",
+  "dist/postinstall.js",
+  "skills/soltask/SKILL.md",
+];
+export const LIMITS = { packedBytes: 512 * 1024, unpackedBytes: 640 * 1024 };
 
 const SMOKE_TIMEOUT_MS = 30_000;
-const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall"];
+const FORBIDDEN_INSTALL_SCRIPTS = ["preinstall", "install"];
+const MODULE_SPECIFIER_RES = [
+  /(?:^|;|\r?\n)[ \t]*import[ \t]*["']([^"'\r\n]+)["']/g,
+  /\}\s*from\s*["']([^"'\r\n]+)["']/g,
+  /(?:^|;|\r?\n)[ \t]*(?:import|export)[ \t]+(?:[A-Za-z0-9_$*]+(?:[ \t]+as[ \t]+[A-Za-z0-9_$]+)?(?:[ \t]*,[ \t]*\*[ \t]+as[ \t]+[A-Za-z0-9_$]+)?)[ \t]+from[ \t]*["']([^"'\r\n]+)["']/g,
+  /\bimport\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g,
+  /\brequire\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g,
+];
 const NPM_DRY_RUN_ENV_RE = /^npm_config_dry[_-]run$/i;
 const isWindows = process.platform === "win32";
 
@@ -112,10 +127,15 @@ export function findManifestProblems(manifest) {
       problems.push(`the package declares ${field}: ${Array.isArray(value) ? value.join(", ") : String(value)}`);
     }
   }
-  for (const name of INSTALL_SCRIPTS) {
+  for (const name of FORBIDDEN_INSTALL_SCRIPTS) {
     if (manifest.scripts?.[name] !== undefined) {
       problems.push(`the package runs a ${name} script on install`);
     }
+  }
+  if (manifest.scripts?.postinstall !== undefined && manifest.scripts.postinstall !== ALLOWED_POSTINSTALL) {
+    problems.push(
+      `manifest.scripts.postinstall must be ${JSON.stringify(ALLOWED_POSTINSTALL)}, found ${JSON.stringify(manifest.scripts.postinstall)}`,
+    );
   }
   if (manifest.bin?.soltask !== "dist/index.js") {
     problems.push(`bin.soltask must be dist/index.js, found ${JSON.stringify(manifest.bin?.soltask)}`);
@@ -135,6 +155,68 @@ export function findEntrypointProblems(content) {
     return [`dist/index.js must start with an LF shebang (#!/usr/bin/env node\\n), found ${JSON.stringify(firstLine)}`];
   }
   return [];
+}
+
+/** Extracts static ESM import/export, dynamic `import()`, and `require()` module specifiers in source order. */
+export function extractModuleSpecifiers(source) {
+  const hits = [];
+  for (const pattern of MODULE_SPECIFIER_RES) {
+    pattern.lastIndex = 0;
+    for (const match of source.matchAll(pattern)) {
+      if (match[1] !== undefined) {
+        hits.push([match.index ?? 0, match[1]]);
+      }
+    }
+  }
+  hits.sort((left, right) => left[0] - right[0]);
+  return hits.map(([, specifier]) => specifier);
+}
+
+/** Verifies `dist/postinstall.js` and its transitive relative import graph use only `node:*` built-ins and files inside `dist/`. */
+export function findPostinstallProblems(packageRoot) {
+  const problems = [];
+  const distRoot = resolve(packageRoot, "dist");
+  const entryRel = "dist/postinstall.js";
+  const entryAbs = resolve(packageRoot, entryRel);
+  if (!existsSync(entryAbs)) {
+    return [`missing postinstall entrypoint: ${entryRel}`];
+  }
+  const entrySource = readFileSync(entryAbs, "utf8");
+  if (entrySource.trim() === "") {
+    return [`postinstall entrypoint is empty: ${entryRel}`];
+  }
+
+  const visited = new Set([entryAbs]);
+  const queue = [entryAbs];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const relFromPkg = relative(packageRoot, current).split(sep).join("/");
+    const source = current === entryAbs ? entrySource : readFileSync(current, "utf8");
+    for (const specifier of extractModuleSpecifiers(source)) {
+      if (specifier.startsWith("node:")) {
+        continue;
+      }
+      if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+        problems.push(`postinstall graph (${relFromPkg}) imports disallowed non-node specifier: ${JSON.stringify(specifier)}`);
+        continue;
+      }
+      const targetAbs = resolve(dirname(current), specifier);
+      const relToDist = relative(distRoot, targetAbs);
+      if (relToDist === "" || relToDist.startsWith("..") || isAbsolute(relToDist)) {
+        problems.push(`postinstall graph (${relFromPkg}) imports outside dist/: ${JSON.stringify(specifier)}`);
+        continue;
+      }
+      if (!existsSync(targetAbs) || !statSync(targetAbs).isFile()) {
+        problems.push(`postinstall graph (${relFromPkg}) references missing relative module: ${JSON.stringify(specifier)}`);
+        continue;
+      }
+      if (!visited.has(targetAbs)) {
+        visited.add(targetAbs);
+        queue.push(targetAbs);
+      }
+    }
+  }
+  return problems;
 }
 
 /** Return a child environment for `npm` with inherited dry-run flags removed unless `--dry-run` is explicitly passed. */
@@ -234,6 +316,11 @@ function smokeTest(tarballPath, projectDir, expectedVersion) {
   if (installed.length !== 1 || installed[0] !== "soltask") {
     problems.push(`installing the tarball pulled in more than the package itself: ${installed.join(", ")}`);
   }
+  for (const rel of ["skills/soltask/SKILL.md", "dist/postinstall.js"]) {
+    if (!existsSync(join(projectDir, "node_modules", "soltask", ...rel.split("/")))) {
+      problems.push(`installed package is missing ${rel}`);
+    }
+  }
 
   let version = expectedVersion;
   if (version === undefined) {
@@ -322,9 +409,11 @@ function main() {
       const unpacked = join(scratch, "unpacked");
       mkdirSync(unpacked);
       execFileSync(tarCommand(), ["-xzf", tarballPath, "-C", unpacked], { stdio: "ignore" });
-      problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8"))));
-      const entryPath = join(unpacked, "package", "dist", "index.js");
+      const unpackedPkg = join(unpacked, "package");
+      problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpackedPkg, "package.json"), "utf8"))));
+      const entryPath = join(unpackedPkg, "dist", "index.js");
       problems.push(...findEntrypointProblems(readFileSync(entryPath)));
+      problems.push(...findPostinstallProblems(unpackedPkg));
       if (!isWindows && (statSync(entryPath).mode & 0o111) === 0) {
         problems.push("dist/index.js is not executable in the tarball");
       }

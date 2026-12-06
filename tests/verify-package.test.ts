@@ -1,15 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   ALLOWED_PATHS,
+  ALLOWED_POSTINSTALL,
   LIMITS,
   REQUIRED_PATHS,
+  extractModuleSpecifiers,
   findEntrypointProblems,
   findManifestProblems,
   findPackProblems,
+  findPostinstallProblems,
   parseArguments,
   quoteWindowsArg,
   resolveSmokeCommand,
@@ -22,6 +26,7 @@ const GOOD_FILES = [
   "package.json",
   "dist/index.js",
   "dist/index.d.ts",
+  "dist/postinstall.js",
   "dist/cli.js",
   "dist/commands/auth.js",
   "dist/commands/auth.d.ts",
@@ -44,8 +49,16 @@ describe("findPackProblems", () => {
   });
 
   it("states the limits and required paths it enforces", () => {
-    expect(LIMITS).toEqual({ packedBytes: 512 * 1024, unpackedBytes: 512 * 1024 });
-    expect(REQUIRED_PATHS).toEqual(["LICENSE", "README.md", "package.json", "dist/index.js", "skills/soltask/SKILL.md"]);
+    expect(ALLOWED_POSTINSTALL).toBe("node dist/postinstall.js");
+    expect(LIMITS).toEqual({ packedBytes: 512 * 1024, unpackedBytes: 640 * 1024 });
+    expect(REQUIRED_PATHS).toEqual([
+      "LICENSE",
+      "README.md",
+      "package.json",
+      "dist/index.js",
+      "dist/postinstall.js",
+      "skills/soltask/SKILL.md",
+    ]);
   });
 
   it.each([
@@ -85,10 +98,13 @@ describe("findPackProblems", () => {
       "missing from the package: LICENSE",
       "missing from the package: README.md",
       "missing from the package: dist/index.js",
+      "missing from the package: dist/postinstall.js",
       "missing from the package: skills/soltask/SKILL.md",
     ]);
     const withoutSkill = GOOD_FILES.filter((path) => path !== "skills/soltask/SKILL.md");
     expect(findPackProblems(pack(withoutSkill))).toEqual(["missing from the package: skills/soltask/SKILL.md"]);
+    const withoutPostinstall = GOOD_FILES.filter((path) => path !== "dist/postinstall.js");
+    expect(findPackProblems(pack(withoutPostinstall))).toEqual(["missing from the package: dist/postinstall.js"]);
   });
 
   it("holds packed and unpacked size to their budgets", () => {
@@ -103,7 +119,7 @@ describe("findPackProblems", () => {
 
   it("reports several problems together", () => {
     const problems = findPackProblems(pack(["src/x.ts", "package.json"], { size: LIMITS.packedBytes + 5 }));
-    expect(problems).toHaveLength(6);
+    expect(problems).toHaveLength(7);
   });
 });
 
@@ -158,8 +174,18 @@ describe("findManifestProblems", () => {
     ]);
   });
 
-  it.each(["preinstall", "install", "postinstall"])("flags a %s script", (name) => {
+  it.each(["preinstall", "install"])("flags a %s script unconditionally", (name) => {
     expect(findManifestProblems(manifest({ scripts: { [name]: "node x.js" } }))).toEqual([`the package runs a ${name} script on install`]);
+  });
+
+  it("allows ONLY the exact node dist/postinstall.js postinstall script", () => {
+    expect(findManifestProblems(manifest({ scripts: { postinstall: ALLOWED_POSTINSTALL } }))).toEqual([]);
+    expect(findManifestProblems(manifest({ scripts: { postinstall: "node x.js" } }))).toEqual([
+      `manifest.scripts.postinstall must be ${JSON.stringify(ALLOWED_POSTINSTALL)}, found "node x.js"`,
+    ]);
+    expect(findManifestProblems(manifest({ scripts: { postinstall: "" } }))).toEqual([
+      `manifest.scripts.postinstall must be ${JSON.stringify(ALLOWED_POSTINSTALL)}, found ""`,
+    ]);
   });
 
   it("insists that bin.soltask is dist/index.js", () => {
@@ -279,6 +305,87 @@ describe("resolveSmokeCommand", () => {
     expect(posix.shell).toBe(false);
     expect(posix.file).toContain(".bin");
     expect(posix.args).toEqual(["--version"]);
+  });
+});
+
+describe("extractModuleSpecifiers and findPostinstallProblems", () => {
+  const scratchDirs: string[] = [];
+  const mkPkg = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), "soltask-verify-postinstall-"));
+    scratchDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    while (scratchDirs.length > 0) {
+      const dir = scratchDirs.pop();
+      if (dir !== undefined) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("extracts static, multi-line, side-effect, dynamic import, and require specifiers", () => {
+    const src = [
+      'import { a,\n  b } from "./local.js";',
+      'import fs from "node:fs";',
+      'export { x } from "../shared.js";',
+      'export * from "./reexport.js";',
+      'import "./side.js";',
+      'const m = await import("external-dyn");',
+      'const c = require("external-cjs");',
+    ].join("\n");
+    expect(extractModuleSpecifiers(src)).toEqual([
+      "./local.js",
+      "node:fs",
+      "../shared.js",
+      "./reexport.js",
+      "./side.js",
+      "external-dyn",
+      "external-cjs",
+    ]);
+  });
+
+  it("validates the postinstall import graph and rejects missing entrypoints, bare packages, escapes, and broken relative links", () => {
+    // Missing entrypoint
+    const emptyPkg = mkPkg();
+    expect(findPostinstallProblems(emptyPkg)).toEqual(["missing postinstall entrypoint: dist/postinstall.js"]);
+
+    // Empty entrypoint
+    const blankPkg = mkPkg();
+    mkdirSync(join(blankPkg, "dist"), { recursive: true });
+    writeFileSync(join(blankPkg, "dist", "postinstall.js"), "   \n");
+    expect(findPostinstallProblems(blankPkg)).toEqual(["postinstall entrypoint is empty: dist/postinstall.js"]);
+
+    // Clean pure node:* + relative graph passes
+    const cleanPkg = mkPkg();
+    mkdirSync(join(cleanPkg, "dist", "skills"), { recursive: true });
+    writeFileSync(join(cleanPkg, "dist", "postinstall.js"), 'import { run } from "./skills/sync.js";\nrun();\n');
+    writeFileSync(join(cleanPkg, "dist", "skills", "sync.js"), 'import { readFileSync } from "node:fs";\nimport { ok } from "../util.js";\nexport const run = () => [readFileSync, ok];\n');
+    writeFileSync(join(cleanPkg, "dist", "util.js"), "export const ok = true;\n");
+    expect(findPostinstallProblems(cleanPkg)).toEqual([]);
+
+    // Transitive bare external import is caught
+    const barePkg = mkPkg();
+    mkdirSync(join(barePkg, "dist", "skills"), { recursive: true });
+    writeFileSync(join(barePkg, "dist", "postinstall.js"), 'import "./skills/sync.js";\n');
+    writeFileSync(join(barePkg, "dist", "skills", "sync.js"), 'import chalk from "chalk";\nexport default chalk;\n');
+    expect(findPostinstallProblems(barePkg)).toEqual([
+      'postinstall graph (dist/skills/sync.js) imports disallowed non-node specifier: "chalk"',
+    ]);
+
+    // Missing relative target and dist/ escape are caught
+    const brokenPkg = mkPkg();
+    mkdirSync(join(brokenPkg, "dist"), { recursive: true });
+    writeFileSync(join(brokenPkg, "package.json"), "{}");
+    writeFileSync(
+      join(brokenPkg, "dist", "postinstall.js"),
+      'import "./missing.js";\nimport "../package.json";\n',
+    );
+    expect(findPostinstallProblems(brokenPkg)).toEqual([
+      'postinstall graph (dist/postinstall.js) references missing relative module: "./missing.js"',
+      'postinstall graph (dist/postinstall.js) imports outside dist/: "../package.json"',
+    ]);
   });
 });
 

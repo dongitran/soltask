@@ -37,6 +37,25 @@ export function tryLstat(path: string): Stats | undefined {
 
 const WINDOWS_DEVICE_PREFIX = /^[\\/]{2}[.?][\\/]/;
 const WINDOWS_READ_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[ \t]*(?:[.:]|$))/i;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const WIN32_RENAME_BACKOFF_MS: readonly number[] = [10, 20, 40, 80, 100];
+const WIN32_TRANSIENT_RENAME_CODES: ReadonlySet<string> = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+/** Synchronously blocks for `ms` milliseconds using `Atomics.wait` (no-op for non-positive durations). */
+export function sleepSync(ms: number): void {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return;
+  }
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+/** True when `path` targets a Windows reserved device name or `\\.\` / `\\?\` namespace on `win32`. */
+export function isWindowsDevicePath(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  return (
+    platform === "win32" &&
+    (WINDOWS_DEVICE_PREFIX.test(path) || path.split(/[\\/]/).some((part) => WINDOWS_READ_DEVICE_NAME.test(part)))
+  );
+}
 
 /** Reads at most `maxBytes` of UTF-8 text along with the open file descriptor's mode (zero TOCTOU race). */
 export function readUtf8FileWithStat(
@@ -44,10 +63,7 @@ export function readUtf8FileWithStat(
   maxBytes: number,
   platform: NodeJS.Platform = process.platform,
 ): { text: string; mode: number } {
-  if (
-    platform === "win32" &&
-    (WINDOWS_DEVICE_PREFIX.test(path) || path.split(/[\\/]/).some((part) => WINDOWS_READ_DEVICE_NAME.test(part)))
-  ) {
+  if (isWindowsDevicePath(path, platform)) {
     throw new CliError(`Refusing to read Windows device path: ${path}`, { exitCode: EXIT_VALIDATION });
   }
   const tooLarge = (): CliError => new CliError(`${path} exceeds the ${maxBytes}-byte limit.`, { exitCode: EXIT_VALIDATION });
@@ -108,6 +124,12 @@ export interface AtomicWriteOptions {
   refuseSymlink?: boolean;
   /** What the file is called in error messages, e.g. "config file". */
   label: string;
+  /** Platform override for deterministic tests (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Rename implementation override for deterministic tests. */
+  renameSync?: (oldPath: string, newPath: string) => void;
+  /** Sleep implementation override for deterministic tests. */
+  sleepMs?: (ms: number) => void;
 }
 
 function writeAll(fd: number, bytes: Buffer, fileMode: number): void {
@@ -121,12 +143,40 @@ function writeAll(fd: number, bytes: Buffer, fileMode: number): void {
   fsyncSync(fd);
 }
 
+function renameWithWin32Retry(
+  tmp: string,
+  target: string,
+  platform: NodeJS.Platform,
+  renameFn: (oldPath: string, newPath: string) => void,
+  sleepFn: (ms: number) => void,
+): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameFn(tmp, target);
+      return;
+    } catch (err) {
+      const code = errorCode(err);
+      const delay =
+        platform === "win32" && code !== undefined && WIN32_TRANSIENT_RENAME_CODES.has(code)
+          ? WIN32_RENAME_BACKOFF_MS[attempt]
+          : undefined;
+      if (delay === undefined) {
+        throw err;
+      }
+      sleepFn(delay);
+    }
+  }
+}
+
 /**
  * Writes `content` to a sibling temp file created exclusively with `fileMode`, then renames it over `path`.
  * A reader never sees a half-written file, and a symlink planted at `path` is refused when requested.
  */
-export function writeFileAtomic(path: string, content: string, options: AtomicWriteOptions): void {
+export function writeFileAtomic(path: string, content: string | Buffer, options: AtomicWriteOptions): void {
   const dir = dirname(path);
+  const platform = options.platform ?? process.platform;
+  const renameFn = options.renameSync ?? renameSync;
+  const sleepFn = options.sleepMs ?? sleepSync;
   let tmp: string | undefined;
   try {
     if (options.refuseSymlink === true && tryLstat(path)?.isSymbolicLink() === true) {
@@ -134,14 +184,14 @@ export function writeFileAtomic(path: string, content: string, options: AtomicWr
     }
     mkdirSync(dir, options.dirMode === undefined ? { recursive: true } : { recursive: true, mode: options.dirMode });
     tmp = join(dir, `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
-    const bytes = Buffer.from(content, "utf8");
+    const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
     const fd = openSync(tmp, "wx", options.fileMode);
     try {
       writeAll(fd, bytes, options.fileMode);
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, path);
+    renameWithWin32Retry(tmp, path, platform, renameFn, sleepFn);
     tmp = undefined;
   } catch (err) {
     if (err instanceof CliError) {
@@ -178,8 +228,11 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** Reads up to `maxBytes` of a regular UTF-8 file (optionally refusing symlinks); returns `undefined` on any failure. */
-export function readBoundedUtf8(filePath: string, maxBytes: number, refuseSymlink = false): string | undefined {
+/** Reads up to `maxBytes` of a regular file (optionally refusing symlinks); returns `undefined` on any failure. */
+export function readBoundedBytes(filePath: string, maxBytes: number, refuseSymlink = false): Buffer | undefined {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    return undefined;
+  }
   try {
     if (refuseSymlink && tryLstat(filePath)?.isSymbolicLink() === true) {
       return undefined;
@@ -200,13 +253,18 @@ export function readBoundedUtf8(filePath: string, maxBytes: number, refuseSymlin
         }
         offset += count;
       }
-      return offset > maxBytes ? undefined : buf.subarray(0, offset).toString("utf8");
+      return offset > maxBytes ? undefined : Buffer.from(buf.subarray(0, offset));
     } finally {
       closeSync(fd);
     }
   } catch {
     return undefined;
   }
+}
+
+/** Reads up to `maxBytes` of a regular UTF-8 file (optionally refusing symlinks); returns `undefined` on any failure. */
+export function readBoundedUtf8(filePath: string, maxBytes: number, refuseSymlink = false): string | undefined {
+  return readBoundedBytes(filePath, maxBytes, refuseSymlink)?.toString("utf8");
 }
 
 /** Reads JSON lockfile metadata without following symlinks; returns `null` when missing, non-file, or malformed. */

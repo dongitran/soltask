@@ -1,5 +1,5 @@
 import { fork } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -363,5 +363,109 @@ setTimeout(() => {
     expect(reclaimed).toBe("recovered-after-ebusy");
     expect(unlinkAttempts).toBeGreaterThanOrEqual(3);
     expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it("retries transient EBUSY and Windows-style EPERM on openSync until deadline and fails cleanly if persistent", () => {
+    const dir = tempDir();
+    const cfgPath = join(dir, "soltask", "config.json");
+    mkdirSync(join(dir, "soltask"), { recursive: true });
+    const lockPath = `${cfgPath}.lock`;
+
+    // 1. Transient EBUSY + EPERM on openSync succeeds cleanly on retry
+    let openAttempts = 0;
+    const acquired = withConfigLock(cfgPath, () => "acquired-after-transient-open", {
+      timeoutMs: 500,
+      minBackoffMs: 5,
+      maxBackoffMs: 10,
+      retryTransientEpermOpen: true,
+      fsOps: {
+        openSync: (path, flags, mode) => {
+          openAttempts += 1;
+          if (openAttempts === 1) {
+            const err = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+            err.code = "EBUSY";
+            throw err;
+          }
+          if (openAttempts === 2) {
+            const err = new Error("EPERM: operation not permitted") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          }
+          return openSync(path, flags, mode);
+        },
+      },
+    });
+    expect(acquired).toBe("acquired-after-transient-open");
+    expect(openAttempts).toBe(3);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 2. Persistent EPERM past timeoutMs retries and throws Could not acquire config lock
+    let epermAttempts = 0;
+    try {
+      withConfigLock(cfgPath, () => "unreachable", {
+        timeoutMs: 40,
+        minBackoffMs: 5,
+        maxBackoffMs: 10,
+        retryTransientEpermOpen: true,
+        fsOps: {
+          openSync: () => {
+            epermAttempts += 1;
+            const err = new Error("EPERM: operation not permitted") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          },
+        },
+      });
+      expect.unreachable("should throw once deadline expires on persistent EPERM");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(EXIT_RUNTIME);
+      expect((err as CliError).message).toContain("Could not acquire config lock");
+      expect((err as CliError).message).toContain("EPERM");
+    }
+    expect(epermAttempts).toBeGreaterThanOrEqual(2);
+
+    // 3. Persistent EBUSY past timeoutMs retries and throws Could not acquire config lock
+    let ebusyAttempts = 0;
+    try {
+      withConfigLock(cfgPath, () => "unreachable", {
+        timeoutMs: 40,
+        minBackoffMs: 5,
+        maxBackoffMs: 10,
+        fsOps: {
+          openSync: () => {
+            ebusyAttempts += 1;
+            const err = new Error("EBUSY: resource busy") as NodeJS.ErrnoException;
+            err.code = "EBUSY";
+            throw err;
+          },
+        },
+      });
+      expect.unreachable("should throw once deadline expires on persistent EBUSY");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(EXIT_RUNTIME);
+      expect((err as CliError).message).toContain("Could not acquire config lock");
+      expect((err as CliError).message).toContain("EBUSY");
+    }
+    expect(ebusyAttempts).toBeGreaterThanOrEqual(2);
+
+    // 4. With retryTransientEpermOpen: false (non-Windows default), EPERM fails immediately without retrying
+    let nonRetryAttempts = 0;
+    expect(() =>
+      withConfigLock(cfgPath, () => "unreachable", {
+        timeoutMs: 200,
+        retryTransientEpermOpen: false,
+        fsOps: {
+          openSync: () => {
+            nonRetryAttempts += 1;
+            const err = new Error("EPERM: operation not permitted") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          },
+        },
+      }),
+    ).toThrow(/Could not acquire config lock/);
+    expect(nonRetryAttempts).toBe(1);
   });
 });

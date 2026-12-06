@@ -83,8 +83,23 @@ function readLockMeta(lockPath: string): LockMeta | null {
   }
 }
 
+function sleepJittered(remaining: number, minBackoffMs: number, maxBackoffMs: number): void {
+  const span = maxBackoffMs - minBackoffMs;
+  const jitter = span > 0 ? Math.floor(Math.random() * (span + 1)) : 0;
+  sleepSync(Math.min(remaining, minBackoffMs + jitter));
+}
+
 function isLockStale(lockPath: string, staleMs: number, localHost: string): boolean {
-  const stats = tryLstat(lockPath);
+  let stats: ReturnType<typeof tryLstat>;
+  try {
+    stats = tryLstat(lockPath);
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "EPERM" || code === "EBUSY") {
+      return false;
+    }
+    throw err;
+  }
   if (stats === undefined) {
     return false;
   }
@@ -127,6 +142,7 @@ export interface ConfigLockOptions {
   staleMs?: number;
   minBackoffMs?: number;
   maxBackoffMs?: number;
+  retryTransientEpermOpen?: boolean;
   fsOps?: Partial<LockFsOps>;
 }
 
@@ -140,6 +156,7 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
   const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
   const minBackoffMs = options.minBackoffMs ?? DEFAULT_LOCK_MIN_BACKOFF_MS;
   const maxBackoffMs = Math.max(minBackoffMs, options.maxBackoffMs ?? DEFAULT_LOCK_MAX_BACKOFF_MS);
+  const retryTransientEpermOpen = options.retryTransientEpermOpen ?? process.platform === "win32";
   const fsOps: LockFsOps = {
     openSync: options.fsOps?.openSync ?? ((path, flags, mode) => openSync(path, flags, mode)),
     fchmodSync: options.fsOps?.fchmodSync ?? fchmodSync,
@@ -167,8 +184,10 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
   while (!acquired) {
+    let fdOpened = false;
     try {
       const fd = fsOps.openSync(lockPath, "wx", 0o600);
+      fdOpened = true;
       let written = false;
       try {
         if (process.platform !== "win32") {
@@ -189,7 +208,17 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
       }
       acquired = true;
     } catch (err) {
-      if (errorCode(err) !== "EEXIST") {
+      const code = errorCode(err);
+      if (code !== "EEXIST") {
+        // Windows NTFS can transiently return EPERM (STATUS_DELETE_PENDING) when another process just unlinked the lockfile.
+        const transientOpen = !fdOpened && (code === "EBUSY" || (code === "EPERM" && retryTransientEpermOpen));
+        if (transientOpen) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            sleepJittered(remaining, minBackoffMs, maxBackoffMs);
+            continue;
+          }
+        }
         throw new CliError(`Could not acquire config lock ${lockPath}: ${errorMessage(err)}`, {
           exitCode: EXIT_RUNTIME,
         });
@@ -199,11 +228,11 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
           fsOps.unlinkSync(lockPath);
           continue;
         } catch (unlinkErr) {
-          const code = errorCode(unlinkErr);
-          if (code === "ENOENT") {
+          const unlinkCode = errorCode(unlinkErr);
+          if (unlinkCode === "ENOENT") {
             continue;
           }
-          if (code !== "EPERM" && code !== "EBUSY") {
+          if (unlinkCode !== "EPERM" && unlinkCode !== "EBUSY") {
             throw new CliError(`Could not reclaim stale config lock ${lockPath}: ${errorMessage(unlinkErr)}`, {
               exitCode: EXIT_RUNTIME,
             });
@@ -219,9 +248,7 @@ export function withConfigLock<T>(configPath: string, fn: () => T, options: Conf
           payload: { ok: false, error: "config_lock_timeout", message },
         });
       }
-      const span = maxBackoffMs - minBackoffMs;
-      const jitter = span > 0 ? Math.floor(Math.random() * (span + 1)) : 0;
-      sleepSync(Math.min(remaining, minBackoffMs + jitter));
+      sleepJittered(remaining, minBackoffMs, maxBackoffMs);
     }
   }
 

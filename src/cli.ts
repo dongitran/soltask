@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { ApiClient, type ApiClientOptions } from "./client.js";
 import { buildRegistry } from "./commands/index.js";
 import { selfUpdateRuntimeFor } from "./commands/self-update.js";
+import { skillSyncRuntimeFor } from "./commands/skill.js";
 import {
   ENV_COMMUNITY,
   ENV_CONFIG,
@@ -34,6 +35,8 @@ import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from ".
 import { emitJson, emitJsonLine, errOut, out, withOutputSinks, type TextSink } from "./output.js";
 import { SELF_UPDATE_COMMAND } from "./self-update/policy.js";
 import { runSelfUpdate } from "./self-update/run.js";
+import { SKILL_SYNC_COMMAND } from "./skills/policy.js";
+import { runCachedSkillSync } from "./skills/sync.js";
 import { errorCode, errorMessage, nonEmptyString, oneLine, stripControls, type JsonObject } from "./util.js";
 import { PROGRAM, VERSION } from "./version.js";
 
@@ -594,7 +597,7 @@ async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> 
     }
     const ctx = makeContext(parsed, io);
     const commandPath = parsed.path.map((step) => step.name).join(" ");
-    if (commandPath !== SELF_UPDATE_COMMAND) {
+    if (commandPath !== SELF_UPDATE_COMMAND && commandPath !== SKILL_SYNC_COMMAND) {
       try {
         const outcome = await runSelfUpdate(
           {
@@ -610,6 +613,19 @@ async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> 
         }
       } catch {
         // Fail open: an unexpected updater fault must never block normal CLI commands.
+      }
+      try {
+        runCachedSkillSync(
+          {
+            configPath: ctx.configPath,
+            cwd: io.cwd,
+            commandPath,
+            dryRun: parsed.global.dryRun,
+          },
+          skillSyncRuntimeFor(io, argv),
+        );
+      } catch {
+        // Fail open: an unexpected skill sync fault must never block normal CLI commands.
       }
     }
     return await spec.handler(ctx);

@@ -243,6 +243,28 @@ export function detectInstallLocation(options: DetectInstallLocationOptions): In
   return loc("local", "project-local node_modules install", pkgDir);
 }
 
+export function resolveInstalledPackage(
+  binPath: string,
+  fallbackPackageDirectory: string | undefined,
+  packageName: string,
+  realpathFn: (path: string) => string = realpathSync,
+  platform: NodeJS.Platform = process.platform,
+): { readonly directory: string; readonly version: string } | undefined {
+  try {
+    const fresh = findPackageManifest(pathFor(platform).dirname(realpathFn(binPath)), packageName, platform);
+    if (fresh !== undefined) {
+      return fresh;
+    }
+  } catch {
+    // Fall back to pre-upgrade package directory.
+  }
+  if (fallbackPackageDirectory === undefined) {
+    return undefined;
+  }
+  const version = readPackageVersion(fallbackPackageDirectory, platform);
+  return version === undefined ? undefined : { directory: fallbackPackageDirectory, version };
+}
+
 export function resolveInstalledVersion(
   binPath: string,
   fallbackPackageDirectory: string | undefined,
@@ -250,15 +272,7 @@ export function resolveInstalledVersion(
   realpathFn: (path: string) => string = realpathSync,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  try {
-    const fresh = findPackageManifest(pathFor(platform).dirname(realpathFn(binPath)), packageName, platform);
-    if (fresh !== undefined) {
-      return fresh.version;
-    }
-  } catch {
-    // Fall back to pre-upgrade package directory.
-  }
-  return fallbackPackageDirectory === undefined ? undefined : readPackageVersion(fallbackPackageDirectory, platform);
+  return resolveInstalledPackage(binPath, fallbackPackageDirectory, packageName, realpathFn, platform)?.version;
 }
 
 const MANUAL_OVERRIDES: ReadonlyMap<InstallKind, string> = new Map([

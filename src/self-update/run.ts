@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { homedir, hostname as osHostname } from "node:os";
 import { errOut } from "../output.js";
+import { syncSkillAfterUpgrade } from "../skills/sync.js";
 import { errorMessage, nonEmptyString, oneLine } from "../util.js";
 import { PROGRAM, VERSION } from "../version.js";
 import {
@@ -9,7 +10,7 @@ import {
   detectInstallLocation,
   manualInstallCommand,
   reexecProcess,
-  resolveInstalledVersion,
+  resolveInstalledPackage,
   runInstall,
   type InstallCommand,
   type ReexecImpl,
@@ -74,6 +75,7 @@ export interface SelfUpdateRuntime {
   readonly isWritable?: (path: string) => boolean;
   readonly exists?: (path: string) => boolean;
   readonly isProcessAlive?: (pid: number) => boolean;
+  readonly syncSkillsImpl?: typeof syncSkillAfterUpgrade;
 }
 
 export type SelfUpdateOutcome =
@@ -108,10 +110,15 @@ export interface ManualSelfUpdateReport {
 }
 
 interface ResolvedRuntime extends SelfUpdateRuntime {
+  readonly syncSkillsImpl: typeof syncSkillAfterUpgrade;
+  readonly explicitHomeDirectory: string | undefined;
   readonly packageName: string;
   readonly installed: string;
   readonly binName: string;
+  readonly configPath: string;
   readonly cwd: string;
+  readonly rawNotice: ((line: string) => void) | undefined;
+  readonly rawDebug: ((line: string) => void) | undefined;
   readonly emitNotice: (line: string) => void;
   readonly emitDebug: (line: string) => void;
 }
@@ -129,6 +136,7 @@ function buildRuntime(options: SelfUpdateOptions, o: Partial<SelfUpdateRuntime> 
     execArgv: o.execArgv ?? process.execArgv,
     platform: o.platform ?? process.platform,
     homeDirectory: o.homeDirectory ?? homedir(),
+    explicitHomeDirectory: o.homeDirectory,
     hostname: o.hostname ?? osHostname,
     now: o.now ?? (() => new Date()),
     fetchImpl: o.fetchImpl ?? fetch,
@@ -140,10 +148,14 @@ function buildRuntime(options: SelfUpdateOptions, o: Partial<SelfUpdateRuntime> 
     isWritable: o.isWritable,
     exists: o.exists,
     isProcessAlive: o.isProcessAlive,
+    syncSkillsImpl: o.syncSkillsImpl ?? syncSkillAfterUpgrade,
     packageName: options.packageName ?? PROGRAM,
     installed: options.currentVersion ?? VERSION,
     binName,
+    configPath: options.configPath,
     cwd: options.cwd ?? process.cwd(),
+    rawNotice: options.notice,
+    rawDebug: options.debug,
     emitNotice: (line: string) => rawNotice(oneLine(line)),
     emitDebug: isTruthyFlag(env[ENV_UPDATE_DEBUG]) ? (line: string) => rawDebug(oneLine(line)) : () => undefined,
   };
@@ -216,20 +228,49 @@ async function installLatest(
     return { kind: "failed", latest, reason, manualCommand };
   };
 
+  let verifiedPkg: { readonly directory: string; readonly version: string };
   try {
     rt.emitNotice(`updating ${rt.packageName} ${rt.installed} -> ${latest}...`);
     const res = await runInstall(installCmd, { env: rt.env, timeoutMs: rt.installTimeoutMs, spawnImpl: rt.spawnImpl });
     if (!res.ok) {
       return failInstall(res.reason);
     }
-    const verified = resolveInstalledVersion(rt.binPath, location.packageDirectory, rt.packageName, rt.realpath, rt.platform);
-    if (verified !== latest) {
-      return failInstall(verified === undefined ? "installed version could not be verified" : `expected ${latest} after install, found ${verified}`);
+    const resolved = resolveInstalledPackage(rt.binPath, location.packageDirectory, rt.packageName, rt.realpath, rt.platform);
+    if (resolved?.version !== latest) {
+      return failInstall(
+        resolved === undefined
+          ? "installed version could not be verified"
+          : `expected ${latest} after install, found ${resolved.version}`,
+      );
     }
+    verifiedPkg = resolved;
     saveState(statePath, { ...state, lastInstall: { version: latest, at, ok: true } }, rt);
     rt.emitNotice(`updated ${rt.packageName} ${rt.installed} -> ${latest}`);
   } finally {
     lock.release();
+  }
+
+  try {
+    rt.syncSkillsImpl(
+      {
+        packageDirectory: verifiedPkg.directory,
+        targetVersion: latest,
+        configPath: rt.configPath,
+        cwd: rt.cwd,
+      },
+      {
+        env: rt.env,
+        platform: rt.platform,
+        ...(rt.explicitHomeDirectory !== undefined ? { homeDirectory: rt.explicitHomeDirectory } : {}),
+        now: rt.now,
+        ...(rt.realpath !== undefined ? { realpath: rt.realpath } : {}),
+        ...(rt.exists !== undefined ? { exists: rt.exists } : {}),
+        ...(rt.rawNotice !== undefined ? { notice: rt.rawNotice } : {}),
+        ...(rt.rawDebug !== undefined ? { debug: rt.rawDebug } : {}),
+      },
+    );
+  } catch (err) {
+    rt.emitDebug(`post-upgrade skill sync failed: ${errorMessage(err)}`);
   }
 
   if (reexec) {

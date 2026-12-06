@@ -1,6 +1,6 @@
 ---
 name: soltask
-description: Use when authenticating, inspecting, triaging, creating, acting on, or streaming task board items, backlog drafts, metadata, templates, agents, local config, session diagnostics, or CLI self-updates with soltask.
+description: Use when authenticating, inspecting, triaging, creating, acting on, or streaming task board items, backlog drafts, metadata, templates, agents, local config, session diagnostics, CLI self-updates, or bundled skill synchronization with soltask.
 ---
 
 # soltask
@@ -9,7 +9,7 @@ Zero-dependency Node.js (`>=22`) CLI for task board management, workflow automat
 
 ## Core Operating Rules
 
-1. **Branch on exit code (`0`–`5`) first; prefer `--json` (`--jsonl` for `watch`).** Data/JSON -> `stdout`; warnings, diagnostics, update notices -> `stderr`. Standard JSON errors emit `{ ok: false, error, message, exit_code, retryable, retry_after? }` (`doctor`, `self-update`, and `--dry-run` preflight return command-specific `ok: false` envelopes).
+1. **Branch on exit code (`0`–`5`) first; prefer `--json` (`--jsonl` for `watch`).** Data/JSON -> `stdout`; warnings, diagnostics, update notices -> `stderr`. Standard JSON errors emit `{ ok: false, error, message, exit_code, retryable, retry_after? }` (`doctor`, `self-update`, `skill sync`, and `--dry-run` preflight return command-specific `ok: false` envelopes).
 2. **Mutations are non-interactive (no `y/n` prompts).** Preview with `--dry-run`. Pass `nsec` via `--nsec-stdin`, `--nsec-file PATH` (`0600`), or `SOLTASK_NSEC` (avoid argv `--nsec`). `config.json` (`0600` in `0700` dir, `<config>.lock`) never stores `nsec`; never print/commit it.
 3. **Inspect before mutating.** Run `doctor --wait-live --json`, `whoami --json`, `inbox --json`, `communities --channels --json`, or `templates [ID] [--check] --json` to verify sync, roles, channels, and entries.
 4. **Precedence, scope & transport:**
@@ -22,7 +22,8 @@ Zero-dependency Node.js (`>=22`) CLI for task board management, workflow automat
    - `--kind`: `brainstorm`, `canon`, `hackathons`, `implementation`, `bug`, `ask`, plus aliases `agent` (`#general`/`agent-lead`) and `plan` (`#plan`/`plan-agent`) sent as `ask`. `hackathons` needs one drafter (`@BA Agent` or `@Tech Agent`).
    - On `reason=decide`, non-`discovery` tasks without wildcard `forWho` (`remediation`/`incident`) route to `resolve`.
 6. **Global options work anywhere:** `--server URL`, `--config PATH`, `-c/--community ID`, `--json`, `--dry-run`, `--wait-live`, `-V/--version`, `-h/--help` (`soltask help [cmd]`). Run `soltask <cmd> --help` for full options.
-7. **Auto-updates & `self-update`:** Writable global installs (`npm`/`pnpm`/`yarn`/`bun`/`volta`) check every `60m` (15m/24h backoff), upgrade stable releases with `--ignore-scripts`, and re-exec once (`SOLTASK_SELF_UPDATE_REEXEC=1`). State: `<config-dir>/updates/soltask.json`. Registry: `SOLTASK_NPM_REGISTRY` > `npm_config_registry` > `$HOME/.npmrc` > `https://registry.npmjs.org` (HTTPS outside loopback). Skips on `CI`, `NO_UPDATE_NOTIFIER`, tests, `--help`/`--version`/`--dry-run`, `help`/`self-update`, `local`/`npx`/`dlx`, or `SOLTASK_AUTO_UPDATE=off`.
+7. **Auto-updates & `self-update`:** Writable global installs (`npm`/`pnpm`/`yarn`/`bun`/`volta`) check every `60m` (15m/24h backoff), upgrade stable releases with `--ignore-scripts`, and re-exec once (`SOLTASK_SELF_UPDATE_REEXEC=1`). State: `<config-dir>/updates/soltask.json`. Registry: `SOLTASK_NPM_REGISTRY` > `npm_config_registry` > `$HOME/.npmrc` > `https://registry.npmjs.org` (HTTPS outside loopback). Skips on `CI`, `NO_UPDATE_NOTIFIER`, tests, `--help`/`--version`/`--dry-run`, `help`/`self-update`/`skill sync`, `local`/`npx`/`dlx`, or `SOLTASK_AUTO_UPDATE=off`.
+8. **Skill auto-sync & `skill sync`:** Bundled `skills/soltask/SKILL.md` auto-syncs across 4 layers: global `postinstall`, `self-update` post-upgrade hook (reads new package), cached `O(1)` pre-command sync (`<config-dir>/updates/skill-sync.json`), and manual `skill sync [--dir PATH]...`. Syncs only existing global agent dirs (0 unsolicited dirs), preserves symlinks (`skipped-symlink`), keeps `stdout` pure, skips local/`npx`/`CI`/tests/`sudo`/`--dry-run` or `SOLTASK_SKILL_SYNC=off`. Explicit `--dir` skips auto-detection and leaves `skill-sync.json` untouched.
 
 ## Command Quick Reference
 
@@ -33,6 +34,7 @@ Zero-dependency Node.js (`>=22`) CLI for task board management, workflow automat
 | `whoami` / `doctor` | Profile/roles; Node, perms, auth, protocol, sync (`--wait-live`) |
 | `config show`, `config set`, `config unset` | Non-secret defaults; `set/unset <community\|server>` |
 | `help [cmd]` / `self-update` | Help; `self-update [--check]` inspects/upgrades global install |
+| `skill` (`skill sync`) | `skill sync [--dir PATH]...` syncs bundled `SKILL.md` (`--dry-run`, `--json`, `--config`) |
 | `communities` / `overview` | Sync + `--channels` (entries, `myRole`); column/draft counts |
 | `templates [ID]` | Offline catalog; `--all` (internal), `--check` (live) |
 | `list` | `--col` (`backlog..canceled,open`), `--channel`, `--template`, `--reason`, `--priority`, `--risk`, `--requester ME\|HEX`, `--label(s)`, `--q`, `--mine`, `--for-me`, `--compact`, `--limit N`, `--sort last\|since\|priority\|key` |
@@ -69,7 +71,7 @@ soltask watch TM-1 --until approve,done --timeout 600 --jsonl
 | Exit | Meaning | Causes & Action |
 | --- | --- | --- |
 | `0` | Success | OK, `--dry-run` ready, `--help`/`--version`, plain `watch --timeout`. Parse `stdout`. |
-| `1` | Runtime | Network/timeout, `404`/`5xx`, `redirect_refused`, config I/O, `doctor`/`self-update` fail. Check `retryable`. |
+| `1` | Runtime | Network/timeout, `404`/`5xx`, `redirect_refused`, config I/O, `doctor`/`self-update`/`skill sync` fail. Check `retryable`. |
 | `2` | Validation | Bad flags, `400`/`422`, ambiguous ref, `preflight_failed` (`blockers[]`). |
 | `3` | Auth/scope | `401`/`403`, missing server, origin/base-path mismatch. Run `doctor`/`config show`; re-login. |
 | `4` | Conflict | `409`/`428`, card/approver/reason guards, `quota_locked` (`until`/`retry_after`), `task_already_closed`, `machine_not_mentionable`, `draft_pending_delivery`. |
@@ -87,6 +89,7 @@ soltask watch TM-1 --until approve,done --timeout 600 --jsonl
 | `SOLTASK_NSEC` / `SOLTASK_SSE_IDLE_MS` / `SOLTASK_DEBUG` | Login `nsec`; SSE idle ms (`60000`); stderr stacks |
 | `SOLTASK_AUTO_UPDATE` / `SOLTASK_UPDATE_INTERVAL_MINUTES` | Policy (`on`\|`notify`\|`off`); interval min (`60`, `0` always) |
 | `SOLTASK_NPM_REGISTRY` / `SOLTASK_UPDATE_DEBUG` / `SOLTASK_SELF_UPDATE_REEXEC` | Registry URL; `[self-update]` debug; `1` re-exec guard |
+| `SOLTASK_SKILL_SYNC` / `SOLTASK_SKILL_SYNC_DEBUG` | Auto skill sync (`on`\|`off`); `[skill-sync]` stderr debug |
 
 ## Subtle Traps
 

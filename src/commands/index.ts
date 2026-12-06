@@ -6,6 +6,7 @@ import { draftCommands } from "./drafts.js";
 import { metaCommands } from "./meta.js";
 import { readCommands } from "./read.js";
 import { selfUpdateCommands } from "./self-update.js";
+import { skillCommands } from "./skill.js";
 import { watchCommands } from "./watch.js";
 
 /** Every top-level command in the order help lists them. */
@@ -19,5 +20,6 @@ export function buildRegistry(): readonly CommandSpec[] {
     ...metaCommands,
     ...actionCommands,
     ...selfUpdateCommands,
+    ...skillCommands,
   ];
 }

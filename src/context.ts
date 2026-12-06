@@ -1,5 +1,6 @@
 import type { ApiClient, ApiClientOptions } from "./client.js";
 import type { SelfUpdateRuntime } from "./self-update/run.js";
+import type { SkillSyncRuntime } from "./skills/sync.js";
 import type { JsonObject } from "./util.js";
 
 export type InputStream = NodeJS.ReadableStream & { isTTY?: boolean };
@@ -26,6 +27,8 @@ export interface RuntimeIO {
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Test seam: overrides for automatic and manual self-update runtime dependencies. */
   selfUpdate?: Partial<SelfUpdateRuntime>;
+  /** Test seam: overrides for automatic and explicit skill sync runtime dependencies. */
+  skillSync?: Partial<SkillSyncRuntime>;
 }
 
 export type OptionValue = string | boolean | readonly (string | boolean)[] | undefined;

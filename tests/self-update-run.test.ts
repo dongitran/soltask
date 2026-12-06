@@ -19,6 +19,7 @@ import {
   type SelfUpdateRuntime,
 } from "../src/self-update/run.js";
 import { acquireUpdateLock, readUpdateState, updateLockPath, updateStatePath, writeUpdateState } from "../src/self-update/state.js";
+import type { CachedSkillSyncOutcome, SkillSyncRuntime } from "../src/skills/sync.js";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -701,5 +702,122 @@ describe("runManualSelfUpdate, formatSelfUpdateStatusLines, and describeOutcome"
       expect(dirtyFetches, badCached).toBe(1);
       expect(dirtyRes, badCached).toEqual({ kind: "current", latest: "0.3.0" });
     }
+  });
+
+  it("invokes syncSkillsImpl after lock release with the freshly resolved package directory on auto and manual upgrades", async () => {
+    const fixture = makeGlobalFixture("0.2.1");
+    const newPkgDir = join(fixture.root, "rotated-pkg", "soltask");
+    mkdirSync(join(newPkgDir, "dist"), { recursive: true });
+    writeFileSync(join(newPkgDir, "package.json"), JSON.stringify({ name: "soltask", version: "0.3.3" }));
+    writeFileSync(join(newPkgDir, "dist", "index.js"), "#!/usr/bin/env node\n");
+
+    let upgraded = false;
+    const events: string[] = [];
+    const syncCalls: Array<{
+      readonly options: { readonly packageDirectory: string; readonly targetVersion: string; readonly configPath: string; readonly cwd?: string };
+      readonly overrides: Partial<SkillSyncRuntime> | undefined;
+      readonly lockExists: boolean;
+    }> = [];
+
+    const syncSkillsImpl = (
+      options: { readonly packageDirectory: string; readonly targetVersion: string; readonly configPath: string; readonly cwd?: string },
+      overrides?: Partial<SkillSyncRuntime>,
+    ): CachedSkillSyncOutcome => {
+      events.push("sync");
+      syncCalls.push({ options, overrides, lockExists: existsSync(updateLockPath(fixture.statePath)) });
+      return { kind: "skipped", reason: "stub" };
+    };
+
+    // 1. Auto-update: symlink rotates to newPkgDir -> syncSkillsImpl runs AFTER lock.release() and BEFORE reexecImpl.
+    const autoOutcome = await runSelfUpdate(
+      { configPath: fixture.configPath, currentVersion: "0.2.1", cwd: fixture.root, notice: () => undefined },
+      baseRuntime(fixture, {
+        realpath: () => (upgraded ? join(newPkgDir, "dist", "index.js") : join(fixture.pkgDir, "dist", "index.js")),
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.3" }), { status: 200 })),
+        spawnImpl: mockSpawn(() => {
+          upgraded = true;
+          return { code: 0 };
+        }),
+        syncSkillsImpl,
+        reexecImpl: () => {
+          events.push("reexec");
+          return Promise.resolve({ exitCode: 0 });
+        },
+      }),
+    );
+    expect(autoOutcome).toEqual({ kind: "updated", from: "0.2.1", to: "0.3.3", exitCode: 0 });
+    expect(events).toEqual(["sync", "reexec"]);
+    expect(syncCalls).toHaveLength(1);
+    expect(syncCalls[0]?.lockExists).toBe(false);
+    expect(syncCalls[0]?.options).toEqual({
+      packageDirectory: newPkgDir,
+      targetVersion: "0.3.3",
+      configPath: fixture.configPath,
+      cwd: fixture.root,
+    });
+    expect(syncCalls[0]?.overrides?.homeDirectory).toBe(fixture.homeDir);
+
+    // 2. Manual --check and --dry-run NEVER invoke syncSkillsImpl.
+    const checkReport = await runManualSelfUpdate(
+      { configPath: fixture.configPath, currentVersion: "0.2.1", checkOnly: true },
+      baseRuntime(fixture, {
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.4" }), { status: 200 })),
+        syncSkillsImpl,
+      }),
+    );
+    expect(checkReport.mode).toBe("check");
+    const dryReport = await runManualSelfUpdate(
+      { configPath: fixture.configPath, currentVersion: "0.2.1", dryRun: true },
+      baseRuntime(fixture, {
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.4" }), { status: 200 })),
+        syncSkillsImpl,
+      }),
+    );
+    expect(dryReport.mode).toBe("dry-run");
+    expect(syncCalls).toHaveLength(1);
+
+    // 3. Manual install invokes syncSkillsImpl with new package directory and fails open if syncSkillsImpl throws.
+    const debugLines: string[] = [];
+    const manualReport = await runManualSelfUpdate(
+      {
+        configPath: fixture.configPath,
+        currentVersion: "0.2.1",
+        cwd: fixture.root,
+        notice: () => undefined,
+        debug: (line) => debugLines.push(line),
+      },
+      baseRuntime(fixture, {
+        env: { [ENV_UPDATE_DEBUG]: "1" },
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.4" }), { status: 200 })),
+        spawnImpl: mockSpawn(() => {
+          fixture.setInstalledVersion("0.3.4");
+          return { code: 0 };
+        }),
+        syncSkillsImpl: (opts) => {
+          syncCalls.push({ options: opts, overrides: undefined, lockExists: existsSync(updateLockPath(fixture.statePath)) });
+          throw new Error("disk full during skill sync");
+        },
+      }),
+    );
+    expect(manualReport.outcome).toEqual({ kind: "updated", from: "0.2.1", to: "0.3.4" });
+    expect(syncCalls).toHaveLength(2);
+    expect(syncCalls[1]?.lockExists).toBe(false);
+    expect(syncCalls[1]?.options.targetVersion).toBe("0.3.4");
+    expect(debugLines.some((line) => line.includes("post-upgrade skill sync failed"))).toBe(true);
+
+    // 4. Explicit `{ syncSkillsImpl: undefined }` coalesces safely to the default implementation.
+    const undefSyncFixture = makeGlobalFixture("0.2.1");
+    const undefSyncReport = await runManualSelfUpdate(
+      { configPath: undefSyncFixture.configPath, currentVersion: "0.2.1", notice: () => undefined },
+      baseRuntime(undefSyncFixture, {
+        syncSkillsImpl: undefined,
+        fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ latest: "0.3.5" }), { status: 200 })),
+        spawnImpl: mockSpawn(() => {
+          undefSyncFixture.setInstalledVersion("0.3.5");
+          return { code: 0 };
+        }),
+      }),
+    );
+    expect(undefSyncReport.outcome).toEqual({ kind: "updated", from: "0.2.1", to: "0.3.5" });
   });
 });

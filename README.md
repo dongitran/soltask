@@ -27,7 +27,7 @@ npx soltask --help
 
 ### Bundled Agent Skill
 
-The published npm package ships a tool-agnostic CLI skill at [`skills/soltask/SKILL.md`](skills/soltask/SKILL.md) with operating rules, command references, exit codes, and JSON contracts for automated workflows.
+The published npm package ships a tool-agnostic CLI skill at [`skills/soltask/SKILL.md`](skills/soltask/SKILL.md) with operating rules, command references, exit codes, and JSON contracts for automated workflows. On global installations, `soltask` automatically synchronizes this bundled skill into already-installed global coding-agent skill directories via `postinstall`, post-upgrade `self-update` hooks, and a fast cached pre-command check — without creating folders for uninstalled tools or overwriting user-managed symlinks. Run `soltask skill sync` at any time to preview (`--dry-run`), re-sync, or install into explicit directories (`--dir PATH`).
 
 ### Build from source
 
@@ -136,6 +136,8 @@ soltask [global options] <command> [command options]
 | `SOLTASK_NPM_REGISTRY` | Override npm registry base URL (`https://`, or loopback `http://`; defaults to `npm_config_registry`, user `$HOME/.npmrc`, then `https://registry.npmjs.org`). |
 | `SOLTASK_UPDATE_DEBUG` | When truthy, logs `[self-update]` diagnostics to stderr. |
 | `SOLTASK_SELF_UPDATE_REEXEC` | Internal re-exec guard set to `1` after an automatic upgrade to prevent update loops. |
+| `SOLTASK_SKILL_SYNC` | Automatic skill synchronization policy: `on` (default for global installs) or `off` (disables automatic sync across `postinstall`, upgrades, and pre-command checks; explicit `skill sync` always runs). |
+| `SOLTASK_SKILL_SYNC_DEBUG` | When truthy, logs `[skill-sync]` diagnostics to stderr. |
 
 ---
 
@@ -349,6 +351,26 @@ soltask self-update --dry-run
 soltask self-update
 ```
 
+### Agent Skill Sync
+
+Global installations automatically keep the bundled `skills/soltask/SKILL.md` synchronized across four layers so it stays current even when package managers block install scripts:
+
+1. **`postinstall` (`node dist/postinstall.js`):** Runs on global installs with zero external dependencies, populating only already-installed global coding-agent directories and exiting `0` silently on local installs, `npx`/`dlx`, `CI`, tests, `--dry-run`, `sudo` root sessions, or `SOLTASK_SKILL_SYNC=off`.
+2. **Post-upgrade hook (`self-update`):** After automatic or manual `self-update` installs a new version (with `--ignore-scripts`), `soltask` reads the newly installed package's `skills/soltask/SKILL.md` and syncs it immediately.
+3. **Cached pre-command sync:** On the first normal CLI command of a global install whose cache is missing or stale (for example after `--ignore-scripts` or a `sudo` global install), `soltask` syncs once and records version + SHA-256 in `<config-dir>/updates/skill-sync.json` (`~/.config/soltask/updates/skill-sync.json` on POSIX; `%APPDATA%\soltask\updates\skill-sync.json` on Windows). Subsequent runs hit the `O(1)` cache silently; notices and debug output go strictly to stderr so `--json`/`--jsonl` stdout stays pure.
+4. **Manual command (`soltask skill sync`):** Synchronizes on demand, previews changes with `--dry-run`, or installs into explicit directories with repeatable `--dir PATH` (skipping auto-detection and leaving `skill-sync.json` untouched). Existing symlinks at the skills directory, `soltask` folder, or `SKILL.md` are preserved (`skipped-symlink`) rather than overwritten.
+
+| Command | Usage | Key Options |
+| --- | --- | --- |
+| `skill` | `soltask skill <sync>` | Subcommand group for managing the bundled agent skill. |
+| `skill sync` | `soltask skill sync [--dir PATH]...` | `--dir PATH` (repeatable explicit skills directory; skips auto-detection and preserves `skill-sync.json`); supports `--dry-run`, `--json`, and `--config`. Exits `0` on success (or 0 detected targets), `1` on partial/runtime sync errors, and `2` on invalid `--dir`. |
+
+```sh
+soltask skill sync --dry-run --json
+soltask skill sync
+soltask skill sync --dir ./.agents/skills --json
+```
+
 ---
 
 ## Exit Codes
@@ -358,7 +380,7 @@ Every command returns a deterministic exit code so scripts can branch reliably w
 | Code | Meaning | Typical Causes |
 | --- | --- | --- |
 | `0` | Success | Command completed, `--dry-run` preflight passed, `--help`/`--version` printed, or timed `watch` tail finished. |
-| `1` | Runtime / network / server error | Network failure, timeout, HTTP `404`/`5xx`, config read/write/symlink refusal, `doctor` health check failure, or `self-update` check/install failure. |
+| `1` | Runtime / network / server error | Network failure, timeout, HTTP `404`/`5xx`, config read/write/symlink refusal, `doctor` health check failure, `self-update` check/install failure, or `skill sync` target write error. |
 | `2` | Validation / usage error | Unknown command or option, invalid flag combination or choice, HTTP `400`/`422`, ambiguous reference, or task preflight blockers. |
 | `3` | Authentication error | Missing/expired/invalid credentials (HTTP `401`/`403`), missing server URL, or origin mismatch with saved config. |
 | `4` | Conflict / state guard | HTTP `409`/`428`, no open approval card, active quota-lock window on `retry` without `--force`, pending-delivery draft edit/delete, or task already `done`/`canceled`. |

@@ -19,8 +19,9 @@ describe("package.json", () => {
     expect(manifest.devDependencies?.["@types/node"]).toMatch(/^\^22\./);
   });
 
-  it("installs the git hooks on a developer's machine and runs every guard before a release", () => {
+  it("installs the git hooks on a developer's machine, wires postinstall, and runs every guard before a release", () => {
     expect(manifest.scripts["prepare"]).toBe("husky");
+    expect(manifest.scripts["postinstall"]).toBe("node dist/postinstall.js");
     const release = manifest.scripts["prepublishOnly"] ?? "";
     for (const step of ["typecheck", "lint", "test:ci", "verify:package", "neutrality -- --history", "neutrality -- --tarball"]) {
       expect(release, step).toContain(step);
@@ -144,7 +145,7 @@ describe("documentation", () => {
     expect(text).toContain("soltask-neutrality");
   });
 
-  it("documents session custody, origin binding, zero nsec persistence, and automatic updates in SECURITY.md", () => {
+  it("documents session custody, origin binding, zero nsec persistence, automatic updates, and skill synchronization in SECURITY.md", () => {
     const text = read("SECURITY.md");
     expect(text).toContain("SOLTASK_COOKIE");
     expect(text).toContain("SOLTASK_UNLOCK_KEY");
@@ -154,6 +155,10 @@ describe("documentation", () => {
     expect(text).toContain("No-redirect policy");
     expect(text).toContain("Automatic updates");
     expect(text).toContain("--ignore-scripts");
+    expect(text).toContain("Agent skill synchronization");
+    expect(text).toContain("postinstall");
+    expect(text).toContain("SOLTASK_SKILL_SYNC");
+    expect(text).toContain("skill-sync.json");
   });
 
   it("documents every top-level command and subcommand from buildRegistry() in README.md", () => {
@@ -188,6 +193,9 @@ describe("documentation", () => {
       "send",
       "retry",
     ]);
+
+    const skillCmd = registry.find((command) => command.name === "skill");
+    expect(skillCmd?.subcommands?.map((sub) => sub.name)).toEqual(["sync"]);
   });
 
   it("documents all exit codes, global options, credential env vars, and doc links in README.md", () => {
@@ -219,12 +227,17 @@ describe("documentation", () => {
       "SOLTASK_NPM_REGISTRY",
       "SOLTASK_UPDATE_DEBUG",
       "SOLTASK_SELF_UPDATE_REEXEC",
+      "SOLTASK_SKILL_SYNC",
+      "SOLTASK_SKILL_SYNC_DEBUG",
     ]) {
       expect(readme, `README.md must document env var ${envVar}`).toContain(envVar);
     }
 
     expect(readme).toContain("self-update");
     expect(readme).toContain("self-update --check");
+    expect(readme).toContain("skill sync");
+    expect(readme).toContain("skill sync --dir");
+    expect(readme).toContain("postinstall");
     expect(readme).toContain("CONTRIBUTING.md");
     expect(readme).toContain("SECURITY.md");
   });

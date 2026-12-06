@@ -16,6 +16,7 @@ import {
   readPackageVersion,
   reexecEnvironment,
   reexecProcess,
+  resolveInstalledPackage,
   resolveInstalledVersion,
   runInstall,
   sanitizeInstallEnv,
@@ -283,13 +284,17 @@ describe("detectInstallLocation (POSIX and Windows)", () => {
     symlinkSync(join(vNew, "dist", "index.js"), binLink);
 
     // Even when passed the stale pre-upgrade packageDirectory (0.2.1), re-resolving binPath finds 0.3.0!
+    expect(resolveInstalledPackage(binLink, vOld, "soltask")).toEqual({ directory: vNew, version: "0.3.0" });
     expect(resolveInstalledVersion(binLink, vOld, "soltask")).toBe("0.3.0");
     expect(readPackageVersion(vOld)).toBe("0.2.1");
     expect(findPackageManifest(join(vNew, "dist"), "soltask")).toEqual({ directory: vNew, version: "0.3.0" });
 
     // Falls back to fallbackPackageDirectory if binPath cannot be resolved.
+    expect(resolveInstalledPackage(join(root, "missing-bin"), vOld, "soltask")).toEqual({ directory: vOld, version: "0.2.1" });
     expect(resolveInstalledVersion(join(root, "missing-bin"), vOld, "soltask")).toBe("0.2.1");
+    expect(resolveInstalledPackage(join(root, "missing-bin"), undefined, "soltask")).toBeUndefined();
     expect(resolveInstalledVersion(join(root, "missing-bin"), undefined, "soltask")).toBeUndefined();
+    expect(resolveInstalledPackage(join(root, "missing-bin"), join(root, "no-such-pkg"), "soltask")).toBeUndefined();
   });
 
   it("ignores foreign packages on real disk (e.g. test runner worker)", () => {

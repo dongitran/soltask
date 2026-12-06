@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildMissingAuthHint } from "../src/cli.js";
-import { ENV_COOKIE, ENV_UNLOCK_KEY } from "../src/config.js";
+import { buildMissingAuthHint, createCookieRenewalHandler } from "../src/cli.js";
+import { ENV_COOKIE, ENV_UNLOCK_KEY, loadConfig, saveConfig, type SessionAuth } from "../src/config.js";
 import { EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
 import { PROGRAM, VERSION } from "../src/version.js";
 import { Sandbox, run } from "./helpers/run-cli.js";
@@ -108,5 +108,127 @@ describe("cli argument parsing, help, version, and errors", () => {
     // Option terminator `--` stops positional command scan cleanly
     const term = await run(["--", "--help"], sandbox);
     expect(term.code).toBe(EXIT_OK);
+  });
+
+  it("sanitizes stderr errors, respects SOLTASK_DEBUG falsy values, keeps parseArgs one-line, and emits single-line JSONL errors for watch/--jsonl", async () => {
+    // SOLTASK_DEBUG="0", "false", "FALSE", "" must NOT print stack traces
+    for (const debugVal of ["", "0", "false", "FALSE"]) {
+      const res = await run(["whoami", "--config", `${sandbox.dir}/clean.json`, "--server", "https://board.example.com"], sandbox, {
+        env: { SOLTASK_TOKEN: "tok_example123", SOLTASK_DEBUG: debugVal },
+        clientOptions: {
+          fetchFn: () => {
+            throw new RangeError("secret-stack-check");
+          },
+        },
+      });
+      expect(res.code).toBe(EXIT_RUNTIME);
+      expect(res.stderr).toContain("secret-stack-check");
+      expect(res.stderr).not.toContain("RangeError: secret-stack-check\n    at ");
+    }
+
+    // reportError sanitizes terminal control chars (ESC, CR, Bidi) in stderr output directly (e.g. via CliError from parseCommandLine)
+    const dirtyErr = await run(["nope\x1b[31mred\rspoof\u202e"], sandbox);
+    expect(dirtyErr.code).toBe(EXIT_VALIDATION);
+    expect(dirtyErr.stderr).not.toContain("\x1b");
+    expect(dirtyErr.stderr).not.toContain("\r");
+    expect(dirtyErr.stderr).not.toContain("\u202e");
+    expect(dirtyErr.stderr).toContain("Unknown command: nope[31mredspoof");
+
+    // Multi-line parseArgs error (e.g. `--text "- bullet"`) is collapsed to a single clean line
+    const dashArg = await run(["reply", "TM-1", "--text", "- bullet"], sandbox);
+    expect(dashArg.code).toBe(EXIT_VALIDATION);
+    expect(dashArg.stderr.trim().split("\n")).toHaveLength(1);
+    expect(dashArg.stderr).toContain("ambiguous");
+
+    // Single-line JSONL error output for `watch --json`, `watch --jsonl`, and parse errors with `--jsonl`
+    for (const args of [
+      ["watch", "--until", "bogus", "--jsonl"],
+      ["watch", "--until", "bogus", "--json"],
+      ["watch", "--bogus", "--json"],
+      ["watch", "--bogus", "--jsonl"],
+    ]) {
+      const res = await run(args, sandbox);
+      expect(res.code).toBe(EXIT_VALIDATION);
+      expect(res.stderr).toBe("");
+      const trimmed = res.stdout.trim();
+      expect(trimmed.includes("\n")).toBe(false);
+      expect(JSON.parse(trimmed)).toMatchObject({ ok: false, exit_code: EXIT_VALIDATION, retryable: false });
+    }
+
+    // Normal non-watch `--json` error stays pretty multi-line JSON with uniform fields
+    const prettyErr = await run(["whoami", "--bogus", "--json"], sandbox);
+    expect(prettyErr.code).toBe(EXIT_VALIDATION);
+    expect(prettyErr.stdout.trim().includes("\n")).toBe(true);
+    expect(JSON.parse(prettyErr.stdout)).toMatchObject({ ok: false, exit_code: EXIT_VALIDATION, retryable: false });
+  });
+
+  it("createCookieRenewalHandler is gated on config cookie sessions and guards against concurrent logout or account switch", () => {
+    const serverUrl = "https://board.example.com";
+    const envCookie: SessionAuth = {
+      mode: "cookie",
+      source: "env",
+      cookieName: "task_board_session_80",
+      cookieValue: "old",
+      unlock: "u1",
+    };
+    const configBearer: SessionAuth = { mode: "bearer", source: "config", token: "tok_abc" };
+    const configCookie: SessionAuth = {
+      mode: "cookie",
+      source: "config",
+      cookieName: "task_board_session_80",
+      cookieValue: "old",
+      unlock: "u1",
+    };
+
+    expect(createCookieRenewalHandler(sandbox.configPath, serverUrl, null)).toBeUndefined();
+    expect(createCookieRenewalHandler(sandbox.configPath, serverUrl, envCookie)).toBeUndefined();
+    expect(createCookieRenewalHandler(sandbox.configPath, serverUrl, configBearer)).toBeUndefined();
+
+    // Preserves concurrent on-disk edits (e.g. community added after session started)
+    saveConfig(sandbox.configPath, {
+      server: serverUrl,
+      cookie_name: "task_board_session_80",
+      cookie_value: "old",
+      unlock: "u1",
+      community: "ops",
+    });
+    const updates: Array<Record<string, unknown>> = [];
+    const renew = createCookieRenewalHandler(sandbox.configPath, serverUrl, configCookie, (u) => updates.push(u));
+    expect(renew).toBeDefined();
+
+    renew?.({ name: "task_board_session_80", value: "fresh_1" });
+    expect(loadConfig(sandbox.configPath)).toMatchObject({
+      server: serverUrl,
+      community: "ops",
+      cookie_name: "task_board_session_80",
+      cookie_value: "fresh_1",
+      unlock: "u1",
+    });
+    expect(updates).toHaveLength(1);
+
+    // Concurrent logout (unlock removed) -> aborts silently without resurrecting session
+    saveConfig(sandbox.configPath, { server: serverUrl });
+    renew?.({ name: "task_board_session_80", value: "ghost_sid" });
+    expect(loadConfig(sandbox.configPath)).toEqual({ server: serverUrl });
+
+    // Concurrent account switch (different unlock) -> aborts silently
+    saveConfig(sandbox.configPath, {
+      server: serverUrl,
+      cookie_name: "task_board_session_80",
+      cookie_value: "other_account_sid",
+      unlock: "u2",
+    });
+    renew?.({ name: "task_board_session_80", value: "stale_u1_sid" });
+    expect(loadConfig(sandbox.configPath)["cookie_value"]).toBe("other_account_sid");
+
+    // Concurrent server origin switch -> aborts silently
+    saveConfig(sandbox.configPath, {
+      server: "https://other.example.com",
+      cookie_name: "task_board_session_80",
+      cookie_value: "other_origin_sid",
+      unlock: "u1",
+    });
+    renew?.({ name: "task_board_session_80", value: "wrong_origin_sid" });
+    expect(loadConfig(sandbox.configPath)["cookie_value"]).toBe("other_origin_sid");
   });
 });

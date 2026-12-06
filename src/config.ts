@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, EXIT_VALIDATION } from "./errors.js";
@@ -12,6 +12,15 @@ export const ENV_UNLOCK_KEY = "SOLTASK_UNLOCK_KEY";
 export const ENV_TOKEN = "SOLTASK_TOKEN";
 export const ENV_NSEC = "SOLTASK_NSEC";
 export const ENV_COMMUNITY = "SOLTASK_COMMUNITY";
+export const MAX_CONFIG_BYTES = 1024 * 1024;
+export const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HEADER_VALUE_RE = /^[\x20-\x7e]+$/;
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*$/i;
+
+/** True when `value` is non-empty printable ASCII without leading/trailing whitespace or control characters. */
+export function isSafeHeaderValue(value: string): boolean {
+  return value.length > 0 && value === value.trim() && HEADER_VALUE_RE.test(value);
+}
 
 export const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -49,10 +58,45 @@ export interface BearerSessionAuth {
 export type SessionAuth = CookieSessionAuth | BearerSessionAuth;
 
 /**
- * Hides credentials a person may have typed into a URL before the URL is echoed in a message.
+ * Hides credentials, query parameters, and fragments a person may have typed into a URL before the URL is echoed.
  */
 function redactUrl(raw: string): string {
-  return raw.replace(/(^|[a-z][a-z0-9+.-]*:\/\/+|\/+|\s)[^\s?#]*@/gi, "$1***@");
+  const clean = oneLine(raw);
+  const schemeSep = clean.indexOf("://");
+  let authStart = 0;
+  if (schemeSep > 0 && SCHEME_RE.test(clean.slice(0, schemeSep))) {
+    authStart = schemeSep + 3;
+    while (authStart < clean.length && clean[authStart] === "/") {
+      authStart += 1;
+    }
+  }
+  const slashIdx = clean.indexOf("/", authStart);
+  const authorityEnd = slashIdx === -1 ? clean.length : slashIdx;
+  const atIdx = clean.lastIndexOf("@", authorityEnd - 1);
+  const firstQ = clean.indexOf("?");
+  const firstH = clean.indexOf("#");
+  let firstCut = -1;
+  if (firstQ !== -1 && firstH !== -1) {
+    firstCut = Math.min(firstQ, firstH);
+  } else if (firstQ !== -1) {
+    firstCut = firstQ;
+  } else if (firstH !== -1) {
+    firstCut = firstH;
+  }
+  const hasUserinfo =
+    atIdx >= authStart && (firstCut === -1 || atIdx < firstCut || clean.slice(authStart, firstCut).includes(":"));
+  const redacted = hasUserinfo ? `${clean.slice(0, authStart)}***@${clean.slice(atIdx + 1)}` : clean;
+  const qIdx = redacted.indexOf("?");
+  const hIdx = redacted.indexOf("#");
+  let cut = -1;
+  if (qIdx !== -1 && hIdx !== -1) {
+    cut = Math.min(qIdx, hIdx);
+  } else if (qIdx !== -1) {
+    cut = qIdx;
+  } else if (hIdx !== -1) {
+    cut = hIdx;
+  }
+  return cut === -1 ? redacted : redacted.slice(0, cut);
 }
 
 /**
@@ -70,7 +114,7 @@ export function normalizeServerUrl(raw: string | null | undefined): string {
   // WHATWG `new URL` silently strips ASCII tabs and line breaks; reject embedded control characters explicitly.
   // eslint-disable-next-line no-control-regex -- rejecting control characters in URLs is intentional
   if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) {
-    throw new CliError(`Invalid server URL ${JSON.stringify(oneLine(redactUrl(text)))}; expected http(s)://host[:port]`, {
+    throw new CliError(`Invalid server URL ${JSON.stringify(redactUrl(text))}; expected http(s)://host[:port]`, {
       exitCode: EXIT_VALIDATION,
     });
   }
@@ -206,10 +250,26 @@ export function loadConfig(path: string): JsonObject {
   try {
     const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW_SAFE | O_NONBLOCK_SAFE);
     try {
-      if (!fstatSync(fd).isFile()) {
+      const fdStats = fstatSync(fd);
+      if (!fdStats.isFile()) {
         throw new CliError(`Config path ${path} is not a regular file`, { exitCode: EXIT_RUNTIME });
       }
-      const raw = readFileSync(fd, "utf8").replace(/^\uFEFF/, "");
+      if (fdStats.size > MAX_CONFIG_BYTES) {
+        throw new CliError(`Config file ${path} exceeds the ${MAX_CONFIG_BYTES}-byte limit`, { exitCode: EXIT_RUNTIME });
+      }
+      const buffer = Buffer.allocUnsafe(MAX_CONFIG_BYTES + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const count = readSync(fd, buffer, offset, buffer.length - offset, null);
+        if (count === 0) {
+          break;
+        }
+        offset += count;
+      }
+      if (offset > MAX_CONFIG_BYTES) {
+        throw new CliError(`Config file ${path} exceeds the ${MAX_CONFIG_BYTES}-byte limit`, { exitCode: EXIT_RUNTIME });
+      }
+      const raw = buffer.subarray(0, offset).toString("utf8").replace(/^\uFEFF/, "");
       data = raw.trim() === "" ? {} : JSON.parse(raw);
     } finally {
       closeSync(fd);
@@ -274,9 +334,11 @@ export interface ConfigFileCheck {
 /** Looks at the config file's type and permissions without reading it. */
 export function inspectConfigFile(path: string, platform: NodeJS.Platform = process.platform): ConfigFileCheck {
   let stats: Stats | undefined;
+  let dirStats: Stats | undefined;
+  const dir = dirname(path);
   try {
-    const dir = dirname(path);
-    if (tryLstat(dir)?.isSymbolicLink() === true) {
+    dirStats = tryLstat(dir);
+    if (dirStats?.isSymbolicLink() === true) {
       return { exists: true, ok: false, problem: "unsafe", detail: `${dir} is a symbolic link; soltask refuses to use it` };
     }
     stats = tryLstat(path);
@@ -300,8 +362,28 @@ export function inspectConfigFile(path: string, platform: NodeJS.Platform = proc
     };
   }
   const mode = stats.mode & 0o777;
-  const ok = (mode & 0o077) === 0;
-  return { exists: true, ok, ...(ok ? {} : { problem: "permissions" as const }), detail: `0${mode.toString(8)} (${path})` };
+  const fileBad = (mode & 0o077) !== 0;
+  const badDirMode = dirStats !== undefined && (dirStats.mode & 0o022) !== 0 ? (dirStats.mode & 0o777) : null;
+  if (fileBad && badDirMode !== null) {
+    return {
+      exists: true,
+      ok: false,
+      problem: "permissions",
+      detail: `0${mode.toString(8)} (${path}); parent directory ${dir} has mode 0${badDirMode.toString(8)} (group/other-writable); run chmod 600 on the file and chmod 700 on the directory`,
+    };
+  }
+  if (fileBad) {
+    return { exists: true, ok: false, problem: "permissions", detail: `0${mode.toString(8)} (${path})` };
+  }
+  if (badDirMode !== null) {
+    return {
+      exists: true,
+      ok: false,
+      problem: "permissions",
+      detail: `parent directory ${dir} has mode 0${badDirMode.toString(8)} (group/other-writable); run chmod 700 on it`,
+    };
+  }
+  return { exists: true, ok: true, detail: `0${mode.toString(8)} (${path})` };
 }
 
 /** A sentence to show when the config file deserves attention, or null when there is nothing to say. */
@@ -311,7 +393,12 @@ export function configPermWarning(path: string, platform: NodeJS.Platform = proc
     return null;
   }
   if (!check.ok) {
-    return check.problem === "permissions" ? `Config file permissions are too open: ${check.detail}; run chmod 600 on it` : check.detail;
+    if (check.problem === "permissions") {
+      return check.detail.includes("chmod ")
+        ? `Config permissions are too open: ${check.detail}`
+        : `Config file permissions are too open: ${check.detail}; run chmod 600 on it`;
+    }
+    return check.detail;
   }
   return platform === "win32" ? check.detail : null;
 }
@@ -333,35 +420,60 @@ export function resolveCommunity(
 
 /** Parses a `name=value` cookie string (stripping any trailing attributes after `;`), or returns null when invalid. */
 export function parseCookiePair(raw: string): { name: string; value: string } | null {
-  const firstPart = raw.split(";", 1)[0]?.trim() ?? "";
+  const rawFirst = raw.split(";", 1)[0] ?? "";
+  if (!HEADER_VALUE_RE.test(rawFirst)) {
+    return null;
+  }
+  const firstPart = rawFirst.trim();
   const eq = firstPart.indexOf("=");
   if (eq <= 0) {
     return null;
   }
   const name = firstPart.slice(0, eq).trim();
   const value = firstPart.slice(eq + 1).trim();
-  if (name === "" || value === "" || /[\s;,]/.test(name) || /[\r\n]/.test(value)) {
+  if (!COOKIE_NAME_RE.test(name) || !isSafeHeaderValue(value)) {
     return null;
   }
   return { name, value };
 }
 
+function presentRawString(value: unknown): string | undefined {
+  if (typeof value !== "string" || value === "" || /^ +$/.test(value)) {
+    return undefined;
+  }
+  return value;
+}
+
+function assertSafeHeader(value: string, fieldName: string): string {
+  if (!isSafeHeaderValue(value)) {
+    throw new CliError(`Invalid ${fieldName}: contains disallowed HTTP header characters.`, { exitCode: EXIT_AUTH });
+  }
+  return value;
+}
+
+function assertValidCookieName(value: string, fieldName: string): string {
+  if (!COOKIE_NAME_RE.test(value)) {
+    throw new CliError(`Invalid ${fieldName}: contains disallowed HTTP cookie name characters.`, { exitCode: EXIT_AUTH });
+  }
+  return value;
+}
+
 /** True when any session credential env var (`SOLTASK_COOKIE`, `SOLTASK_UNLOCK_KEY`, `SOLTASK_TOKEN`) is set. */
 export function hasEnvCredentials(env: NodeJS.ProcessEnv = process.env): boolean {
   return (
-    nonEmptyString(env[ENV_COOKIE]) !== undefined ||
-    nonEmptyString(env[ENV_UNLOCK_KEY]) !== undefined ||
-    nonEmptyString(env[ENV_TOKEN]) !== undefined
+    presentRawString(env[ENV_COOKIE]) !== undefined ||
+    presentRawString(env[ENV_UNLOCK_KEY]) !== undefined ||
+    presentRawString(env[ENV_TOKEN]) !== undefined
   );
 }
 
 /** True when the saved config holds session credentials (cookie+unlock or token). */
 export function hasSavedCredentials(cfg: Readonly<JsonObject>): boolean {
   const hasCookie =
-    nonEmptyString(cfg["cookie_name"]) !== undefined &&
-    nonEmptyString(cfg["cookie_value"]) !== undefined &&
-    nonEmptyString(cfg["unlock"]) !== undefined;
-  return hasCookie || nonEmptyString(cfg["token"]) !== undefined;
+    presentRawString(cfg["cookie_name"]) !== undefined &&
+    presentRawString(cfg["cookie_value"]) !== undefined &&
+    presentRawString(cfg["unlock"]) !== undefined;
+  return hasCookie || presentRawString(cfg["token"]) !== undefined;
 }
 
 /**
@@ -381,10 +493,16 @@ export function resolveSession(
   if (serverOrigin(serverUrl) === null) {
     return null;
   }
-  const envCookieRaw = nonEmptyString(env[ENV_COOKIE]);
-  const envUnlock = nonEmptyString(env[ENV_UNLOCK_KEY]);
-  if (envCookieRaw !== undefined || envUnlock !== undefined) {
-    if (envCookieRaw !== undefined && envUnlock !== undefined) {
+  const envCookieRaw = presentRawString(env[ENV_COOKIE]);
+  const envUnlockRaw = presentRawString(env[ENV_UNLOCK_KEY]);
+  if (envCookieRaw !== undefined || envUnlockRaw !== undefined) {
+    if (envCookieRaw !== undefined) {
+      assertSafeHeader(envCookieRaw, ENV_COOKIE);
+    }
+    if (envUnlockRaw !== undefined) {
+      assertSafeHeader(envUnlockRaw, ENV_UNLOCK_KEY);
+    }
+    if (envCookieRaw !== undefined && envUnlockRaw !== undefined) {
       const parsed = parseCookiePair(envCookieRaw);
       if (parsed !== null) {
         return {
@@ -392,34 +510,43 @@ export function resolveSession(
           source: "env",
           cookieName: parsed.name,
           cookieValue: parsed.value,
-          unlock: envUnlock,
+          unlock: envUnlockRaw,
         };
       }
+      if (envCookieRaw.includes("=")) {
+        throw new CliError(`Invalid ${ENV_COOKIE}: contains disallowed HTTP header characters.`, { exitCode: EXIT_AUTH });
+      }
     }
-    const envTokenFallback = nonEmptyString(env[ENV_TOKEN]);
+    const envTokenFallback = presentRawString(env[ENV_TOKEN]);
     if (envTokenFallback !== undefined) {
-      return { mode: "bearer", source: "env", token: envTokenFallback };
+      return { mode: "bearer", source: "env", token: assertSafeHeader(envTokenFallback, ENV_TOKEN) };
     }
     return null;
   }
-  const envToken = nonEmptyString(env[ENV_TOKEN]);
+  const envToken = presentRawString(env[ENV_TOKEN]);
   if (envToken !== undefined) {
-    return { mode: "bearer", source: "env", token: envToken };
+    return { mode: "bearer", source: "env", token: assertSafeHeader(envToken, ENV_TOKEN) };
   }
 
   const savedServer = nonEmptyString(cfg["server"]);
   if (savedServer === undefined || !sameServerOrigin(serverUrl, savedServer)) {
     return null;
   }
-  const cookieName = nonEmptyString(cfg["cookie_name"]);
-  const cookieValue = nonEmptyString(cfg["cookie_value"]);
-  const unlock = nonEmptyString(cfg["unlock"]);
+  const cookieName = presentRawString(cfg["cookie_name"]);
+  const cookieValue = presentRawString(cfg["cookie_value"]);
+  const unlock = presentRawString(cfg["unlock"]);
   if (cookieName !== undefined && cookieValue !== undefined && unlock !== undefined) {
-    return { mode: "cookie", source: "config", cookieName, cookieValue, unlock };
+    return {
+      mode: "cookie",
+      source: "config",
+      cookieName: assertValidCookieName(cookieName, "cookie_name"),
+      cookieValue: assertSafeHeader(cookieValue, "cookie_value"),
+      unlock: assertSafeHeader(unlock, "unlock"),
+    };
   }
-  const savedToken = nonEmptyString(cfg["token"]);
+  const savedToken = presentRawString(cfg["token"]);
   if (savedToken !== undefined) {
-    return { mode: "bearer", source: "config", token: savedToken };
+    return { mode: "bearer", source: "config", token: assertSafeHeader(savedToken, "token") };
   }
   return null;
 }

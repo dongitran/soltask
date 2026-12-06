@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   COLUMNS,
   HACKATHON_DRAFTER_HINT,
+  MAX_EVENT_CONTENT_BYTES,
   OPEN_COLUMNS,
   PRIORITIES,
   REASONS,
@@ -19,6 +20,7 @@ import {
   resolveTaskRef,
   splitDraftBody,
   templateOf,
+  utf8ByteLength,
 } from "../src/domain.js";
 import { EXIT_RUNTIME, EXIT_VALIDATION, type CliError } from "../src/errors.js";
 import type { AgentView, ChannelView, TaskReason, TaskSummary } from "../src/types.js";
@@ -192,6 +194,8 @@ describe("domain constants and pure helpers", () => {
     expect(Object.keys(TASK_KINDS)).toEqual(["brainstorm", "canon", "hackathons", "implementation", "bug", "ask"]);
     expect(Object.keys(REASONS)).toHaveLength(7);
     expect(PRIORITIES).toEqual(["low", "normal", "high", "urgent"]);
+    expect(MAX_EVENT_CONTENT_BYTES).toBe(65_536);
+    expect(utf8ByteLength("hi\u{1f680}")).toBe(6);
   });
 
   it("evaluates canStart, templateOf, and hackathonDrafters accurately", () => {
@@ -205,6 +209,8 @@ describe("domain constants and pure helpers", () => {
     expect(templateOf("ba-agent", "canon")).toBe("canon");
     expect(templateOf("hackathon-lead", "hackathons")).toBe("hackathons");
     expect(templateOf("unknown-agent", "general")).toBe("ask");
+    expect(templateOf("constructor", "general")).toBe("ask");
+    expect(templateOf("toString", "general")).toBe("ask");
 
     expect(hackathonDrafters("Please draft with @BA Agent.")).toEqual(["ba-agent"]);
     expect(hackathonDrafters("Ask @Tech Agent and @BA Agent")).toEqual(["tech-agent", "ba-agent"]);
@@ -517,5 +523,90 @@ describe("preflightNewTask", () => {
     expect(noProfile.ok).toBe(false);
     expect(noProfile.blockers).toContain("Title is required.");
     expect(noProfile.blockers).toContain("Ops Helper has no profile on the relay yet.");
+  });
+
+  it("guards Object.prototype collisions and blocks mismatched channel/entry overrides on fixed-destination kinds", () => {
+    // Object.prototype keys in kind or delivery.entry never collide with Object.prototype
+    const protoKind = preflightNewTask({
+      community: "team",
+      title: "Proto kind",
+      kind: "constructor" as any,
+      channels,
+      agents,
+    });
+    expect(protoKind.ok).toBe(false);
+    expect(protoKind.blockers).toContain("Choose a task kind or channel.");
+
+    const protoDelivery = preflightNewTask({
+      community: "team",
+      title: "Proto delivery",
+      delivery: { channel: "ch-brainstorm", entry: "toString" },
+      channels,
+      agents,
+    });
+    expect(protoDelivery.ok).toBe(false);
+    expect(protoDelivery.entry).toBeNull();
+    expect(protoDelivery.blockers.some((b) => b.includes("not configured"))).toBe(true);
+
+    // Matching explicit channel/entry (by slug/ID and ID/name) on fixed-destination kind stays valid
+    const matchingFixed = preflightNewTask({
+      community: "team",
+      title: "Matching explicit",
+      kind: "brainstorm",
+      channel: "ch-brainstorm",
+      entry: "@Brainstorm Lead",
+      channels,
+      agents,
+    });
+    expect(matchingFixed.ok).toBe(true);
+    expect(matchingFixed.blockers).toEqual([]);
+
+    const matchingBySlugAndId = preflightNewTask({
+      community: "team",
+      title: "Matching slug and id",
+      kind: "brainstorm",
+      channel: "#brainstorm",
+      entry: "brainstorm-lead",
+      channels,
+      agents,
+    });
+    expect(matchingBySlugAndId.ok).toBe(true);
+
+    // Mismatched channel on fixed-destination kind adds blocker
+    const badChannel = preflightNewTask({
+      community: "team",
+      title: "Wrong channel",
+      kind: "brainstorm",
+      channel: "#general",
+      channels,
+      agents,
+    });
+    expect(badChannel.ok).toBe(false);
+    expect(badChannel.blockers).toContain("Brainstorm uses its assigned lead in #brainstorm.");
+
+    // Mismatched entry on fixed-destination kind adds blocker
+    const badEntry = preflightNewTask({
+      community: "team",
+      title: "Wrong entry",
+      kind: "brainstorm",
+      entry: "agent-lead",
+      channels,
+      agents,
+    });
+    expect(badEntry.ok).toBe(false);
+    expect(badEntry.blockers).toContain("Brainstorm uses its assigned lead in #brainstorm.");
+
+    // Mismatched both channel and entry adds the blocker once
+    const badBoth = preflightNewTask({
+      community: "team",
+      title: "Wrong both",
+      kind: "brainstorm",
+      channel: "ch-general",
+      entry: "@Agent Lead",
+      channels,
+      agents,
+    });
+    expect(badBoth.ok).toBe(false);
+    expect(badBoth.blockers.filter((b) => b === "Brainstorm uses its assigned lead in #brainstorm.")).toHaveLength(1);
   });
 });

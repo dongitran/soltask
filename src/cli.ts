@@ -17,6 +17,7 @@ import {
   resolveSession,
   sameServerOrigin,
   saveConfig,
+  type SessionAuth,
 } from "./config.js";
 import type {
   CommandContext,
@@ -27,8 +28,8 @@ import type {
   RuntimeIO,
 } from "./context.js";
 import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from "./errors.js";
-import { emitJson, errOut, out, withOutputSinks, type TextSink } from "./output.js";
-import { errorCode, errorMessage, nonEmptyString, utcNowIso, type JsonObject } from "./util.js";
+import { emitJson, emitJsonLine, errOut, out, withOutputSinks, type TextSink } from "./output.js";
+import { errorCode, errorMessage, nonEmptyString, oneLine, stripControls, utcNowIso, type JsonObject } from "./util.js";
 import { PROGRAM, VERSION } from "./version.js";
 
 const DESCRIPTION = "Zero-dependency CLI for task board management, workflow automation, and realtime monitoring";
@@ -146,7 +147,7 @@ function parseCommandLine(argv: readonly string[], registry: readonly CommandSpe
       allowPositionals: true,
     });
   } catch (err) {
-    const message = errorMessage(err).split(". ")[0] ?? "Invalid arguments";
+    const message = oneLine(errorMessage(err).split(/\.\s+/)[0] ?? "Invalid arguments").trim();
     const unknownOption = errorCode(err) === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
     const where = [PROGRAM, ...path.map((step) => step.name)].join(" ");
     throw new CliError(unknownOption ? `${message}. Run '${where} --help' to list its options.` : message, {
@@ -251,6 +252,45 @@ export function buildMissingAuthHint(cfg: Readonly<JsonObject>, serverUrl: strin
   return undefined;
 }
 
+/**
+ * Builds a concurrency-safe cookie renewal callback for config-backed cookie sessions.
+ * Re-reads the config file immediately before saving and aborts silently if the user logged out,
+ * switched accounts, or switched server origins in the meantime.
+ */
+export function createCookieRenewalHandler(
+  configPath: string,
+  serverUrl: string,
+  session: SessionAuth | null,
+  onUpdate?: (updated: JsonObject) => void,
+): ((cookie: { name: string; value: string }) => void) | undefined {
+  if (session?.source !== "config" || session.mode !== "cookie") {
+    return undefined;
+  }
+  const expectedUnlock = session.unlock;
+  return (cookie: { name: string; value: string }): void => {
+    try {
+      const diskCfg = loadConfig(configPath);
+      const diskServer = nonEmptyString(diskCfg["server"]);
+      if (diskServer === undefined || !sameServerOrigin(serverUrl, diskServer)) {
+        return;
+      }
+      if (diskCfg["unlock"] !== expectedUnlock) {
+        return;
+      }
+      const updated: JsonObject = {
+        ...diskCfg,
+        cookie_name: cookie.name,
+        cookie_value: cookie.value,
+        saved_at: utcNowIso(),
+      };
+      saveConfig(configPath, updated);
+      onUpdate?.(updated);
+    } catch (err) {
+      errOut(`Warning: could not persist renewed session cookie: ${errorMessage(err)}`);
+    }
+  };
+}
+
 function makeContext(parsed: Parsed, io: RuntimeIO): CommandContext {
   const configPath = resolveConfigPath(parsed.global.config, { env: io.env, platform: io.platform });
   let config: JsonObject | undefined;
@@ -289,23 +329,9 @@ function makeContext(parsed: Parsed, io: RuntimeIO): CommandContext {
         const serverUrl = resolveServer(parsed.global.server, cfg, io.env);
         const session = resolveSession(cfg, serverUrl, io.env);
         const missingAuthHint = session === null ? buildMissingAuthHint(cfg, serverUrl, io.env) : undefined;
-        const onCookieRenewed =
-          session?.source === "config"
-            ? (cookie: { name: string; value: string }): void => {
-                const updated: JsonObject = {
-                  ...ctx.config(),
-                  cookie_name: cookie.name,
-                  cookie_value: cookie.value,
-                  saved_at: utcNowIso(),
-                };
-                config = updated;
-                try {
-                  saveConfig(configPath, updated);
-                } catch (err) {
-                  errOut(`Warning: could not persist renewed session cookie: ${errorMessage(err)}`);
-                }
-              }
-            : undefined;
+        const onCookieRenewed = createCookieRenewalHandler(configPath, serverUrl, session, (updated) => {
+          config = updated;
+        });
         const clientOpts: ApiClientOptions = {
           ...(io.sleepFn === undefined ? {} : { sleepFn: io.sleepFn }),
           ...io.clientOptions,
@@ -327,7 +353,16 @@ function makeContext(parsed: Parsed, io: RuntimeIO): CommandContext {
   return ctx;
 }
 
-function reportError(err: unknown, json: boolean, io: RuntimeIO): number {
+function isDebugEnabled(env: NodeJS.ProcessEnv): boolean {
+  const raw = env["SOLTASK_DEBUG"];
+  if (raw === undefined) {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
+function reportError(err: unknown, json: boolean, jsonl: boolean, io: RuntimeIO): number {
   let cliError: CliError;
   if (err instanceof CliError) {
     cliError = err;
@@ -337,24 +372,30 @@ function reportError(err: unknown, json: boolean, io: RuntimeIO): number {
       exitCode: EXIT_RUNTIME,
       payload: { ok: false, error: "unexpected_error", message },
     });
-    if (io.env["SOLTASK_DEBUG"] && err instanceof Error && err.stack !== undefined) {
-      errOut(err.stack);
+    if (isDebugEnabled(io.env) && err instanceof Error && err.stack !== undefined) {
+      errOut(stripControls(err.stack));
     }
   }
-  if (json) {
+  if (jsonl) {
+    emitJsonLine(errorToJson(cliError));
+  } else if (json) {
     emitJson(errorToJson(cliError));
   } else {
-    errOut(cliError.message);
+    errOut(stripControls(cliError.message));
   }
   return cliError.exitCode;
 }
 
 async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> {
   let json = argv.includes("--json");
+  let jsonl =
+    argv.includes("--jsonl") ||
+    (json && firstPositional(argv, toParseOptions(GLOBAL_OPTIONS))?.value === "watch");
   try {
     const registry = buildRegistry();
     const parsed = parseCommandLine(argv, registry);
     json = parsed.global.json;
+    jsonl = parsed.values["jsonl"] === true || (parsed.spec?.name === "watch" && json);
     if (parsed.wantsVersion) {
       if (json) {
         emitJson({ version: VERSION });
@@ -379,7 +420,7 @@ async function execute(argv: readonly string[], io: RuntimeIO): Promise<number> 
     }
     return await spec.handler(makeContext(parsed, io));
   } catch (err) {
-    return reportError(err, json, io);
+    return reportError(err, json, jsonl, io);
   }
 }
 

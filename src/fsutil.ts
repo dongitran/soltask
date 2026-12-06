@@ -38,6 +38,8 @@ export function tryLstat(path: string): Stats | undefined {
 }
 
 export const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ \t]*(?:\.|$))/i;
+const WINDOWS_DEVICE_PREFIX = /^[\\/]{2}[.?][\\/]/;
+const WINDOWS_READ_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[ \t]*(?:[.:]|$))/i;
 
 /** An explicit absolute destination is allowed. A relative destination stays inside its base directory. */
 export function resolveOutputPath(base: string, name: string): string {
@@ -135,7 +137,13 @@ export function checkOutputPath(path: string, baseDir?: string): Stats | undefin
 }
 
 /** Reads at most `maxBytes` of UTF-8 text, accepting a byte order mark and normalizing line endings. */
-export function readUtf8File(path: string, maxBytes: number): string {
+export function readUtf8File(path: string, maxBytes: number, platform: NodeJS.Platform = process.platform): string {
+  if (
+    platform === "win32" &&
+    (WINDOWS_DEVICE_PREFIX.test(path) || path.split(/[\\/]/).some((part) => WINDOWS_READ_DEVICE_NAME.test(part)))
+  ) {
+    throw new CliError(`Refusing to read Windows device path: ${path}`, { exitCode: EXIT_VALIDATION });
+  }
   const tooLarge = (): CliError => new CliError(`${path} exceeds the ${maxBytes}-byte limit.`, { exitCode: EXIT_VALIDATION });
   let content: Buffer;
   try {

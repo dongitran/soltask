@@ -71,6 +71,8 @@ describe("errors", () => {
       error: "cli_error",
       message: "Something failed",
       exit_code: EXIT_CONFLICT,
+      retryable: true,
+      retry_after: 5,
     });
 
     const withCustom = new CliError("Nope", { payload: { error: "   ", detail: 1 }, exitCode: EXIT_VALIDATION });
@@ -80,6 +82,7 @@ describe("errors", () => {
       detail: 1,
       message: "Nope",
       exit_code: EXIT_VALIDATION,
+      retryable: false,
     });
   });
 });
@@ -104,7 +107,9 @@ describe("util", () => {
     expect(utcNowIso(new Date("2026-06-01T12:34:56.789Z"))).toBe("2026-06-01T12:34:56Z");
     expect(splitCsvList(["a, b", "b,c", " ", ""])).toEqual(["a", "b", "c"]);
     expect(oneLine("hi\n\x1b[31mred")).toBe("hi  [31mred");
+    expect(oneLine("a\u061cb\u200ec\u200fd\u202ae\u202ef\u2066g\u2069h")).toBe("abcdefgh");
     expect(stripControls("ok\n\t\x1b[31m")).toBe("ok\n\t[31m");
+    expect(stripControls("line1\r\nline2\rspoof\u061c\u200e\u200f\u202a\u202e\u2066\u2069!")).toBe("line1\nline2spoof!");
     expect(hasDisallowedControls("ok\n\t")).toBe(false);
     expect(hasDisallowedControls("bad\x07")).toBe(true);
     expect(truncate("abcdef", 4)).toBe("abc\u2026");
@@ -161,6 +166,23 @@ describe("output", () => {
     expect(formatTimestamp(1_700_000_000)).toBe("2023-11-14 22:13:20Z");
     expect(formatTimestamp(null)).toBe("-");
     expect(formatTimestamp("custom")).toBe("custom");
+    expect(formatTimestamp("bad\x1b[31m\n2026")).toBe("bad [31m 2026");
     expect(formatTimestamp({ k: 1 })).toBe('{"k":1}');
+
+    // emitJson and emitJsonLine escape DEL and 8-bit C1 controls ([\u007f-\u009f]) as valid RFC 8259 \uXXXX
+    const c1Out: string[] = [];
+    withOutputSinks(
+      { stdout: { write: (c) => c1Out.push(c) }, stderr: { write: () => undefined } },
+      () => {
+        emitJson({ text: "hi\u007f\u0080\u009b31m" });
+        emitJsonLine({ text: "hi\u007f\u0080\u009b31m" });
+      },
+    );
+    expect(c1Out[0]).toContain("\\u007f\\u0080\\u009b31m");
+    expect(c1Out[1]).toContain("\\u007f\\u0080\\u009b31m");
+    expect(/[\u007f-\u009f]/.test(c1Out[0] ?? "")).toBe(false);
+    expect(/[\u007f-\u009f]/.test(c1Out[1] ?? "")).toBe(false);
+    expect(JSON.parse(c1Out[0] ?? "")).toEqual({ text: "hi\u007f\u0080\u009b31m" });
+    expect(JSON.parse(c1Out[1] ?? "")).toEqual({ text: "hi\u007f\u0080\u009b31m" });
   });
 });

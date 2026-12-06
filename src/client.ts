@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { isNonLoopbackHttp, type SessionAuth } from "./config.js";
+import { COOKIE_NAME_RE, isNonLoopbackHttp, isSafeHeaderValue, type SessionAuth } from "./config.js";
 import { CliError, EXIT_AUTH, EXIT_RUNTIME, exitCodeForStatus } from "./errors.js";
 import { errOut } from "./output.js";
 import type { CommunityView, LinkState, MeResponse, SignInResponse, StreamEvent } from "./types.js";
@@ -13,11 +13,14 @@ export const MAX_RATE_LIMIT_RETRIES = 2;
 export const MAX_RETRY_SLEEP_MS = 5_000;
 export const DEFAULT_WAIT_LIVE_TIMEOUT_MS = 15_000;
 export const WAIT_LIVE_POLL_MS = 250;
+export const MAX_SSE_LINE_BYTES = 256 * 1024;
+export const MAX_SSE_EVENT_BYTES = 1024 * 1024;
 
 // Headers a browser sends to say which page a request came from. A CLI client is not a page, so callers never send them.
 const FORBIDDEN_REQUEST_HEADERS = /^(?:origin|sec-fetch-.*)$/i;
 const MIN_VERSION_HEADER = /^x-(?:[a-z0-9-]+-)?cli-min-version$/i;
 const RETRYABLE_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
+const KNOWN_SSE_EVENTS: ReadonlySet<string> = new Set(["task", "typing", "status"]);
 const TLS_ERROR_PATTERN = /(?:CERT_|ERR_TLS_|UNABLE_TO_VERIFY|SELF_SIGNED|DEPTH_ZERO|HOSTNAME_MISMATCH|ERR_SSL_)/i;
 
 export interface ParsedCookie {
@@ -76,6 +79,8 @@ export interface WaitLiveResult {
 export interface StreamEventsOptions {
   signal?: AbortSignal;
   headers?: Readonly<Record<string, string>>;
+  /** Invoked right after the SSE response passes status and Content-Type checks, before reading frames. */
+  onOpen?: () => void | Promise<void>;
 }
 
 interface RawResponse {
@@ -168,14 +173,21 @@ function splitCombinedSetCookie(combined: string): string[] {
 
 function parseSingleSetCookie(header: string): ParsedCookie | null {
   const segments = header.split(";");
-  const first = segments[0]?.trim() ?? "";
+  const rawFirst = segments[0] ?? "";
+  if (rawFirst === "" || !/^[\x20-\x7e]+$/.test(rawFirst)) {
+    return null;
+  }
+  const first = rawFirst.trim();
   const eq = first.indexOf("=");
   if (eq <= 0) {
     return null;
   }
   const name = first.slice(0, eq).trim();
   const value = first.slice(eq + 1).trim();
-  if (name === "") {
+  if (!COOKIE_NAME_RE.test(name)) {
+    return null;
+  }
+  if (value !== "" && !isSafeHeaderValue(value)) {
     return null;
   }
   const maxAgeZero = segments.slice(1).some((attr) => /^max-age\s*=\s*0$/i.test(attr.trim()));
@@ -219,6 +231,7 @@ export function parseSetCookie(headers: Headers | readonly string[], preferredNa
     if (exact !== undefined) {
       return exact;
     }
+    return parsed.find((cookie) => cookie.name.startsWith("task_board_session")) ?? null;
   }
   const sessionCookie = parsed.find((cookie) => cookie.name.startsWith("task_board_session"));
   return sessionCookie ?? parsed[0] ?? null;
@@ -241,17 +254,108 @@ function redactLocation(location: string, baseUrl: string): string {
   }
 }
 
+const DESCRIBE_SAMPLE_LIMIT = 8192;
+
+function isTagBoundary(ch: string | undefined): boolean {
+  return ch === ">" || ch === "/" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function extractHtmlTagText(html: string, tag: string): string | undefined {
+  const lower = html.toLowerCase();
+  const openNeedle = `<${tag}`;
+  const closeNeedle = `</${tag}`;
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf(openNeedle, pos);
+    if (start === -1) {
+      return undefined;
+    }
+    const afterTag = lower[start + openNeedle.length];
+    if (!isTagBoundary(afterTag)) {
+      pos = start + openNeedle.length;
+      continue;
+    }
+    const openEnd = lower.indexOf(">", start + openNeedle.length);
+    if (openEnd === -1) {
+      return undefined;
+    }
+    const closeStart = lower.indexOf(closeNeedle, openEnd + 1);
+    if (closeStart === -1) {
+      return undefined;
+    }
+    return html.slice(openEnd + 1, closeStart);
+  }
+  return undefined;
+}
+
+function stripHtmlTagBlocks(html: string, tag: string): string {
+  const lower = html.toLowerCase();
+  const openNeedle = `<${tag}`;
+  const closeNeedle = `</${tag}`;
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < html.length) {
+    const start = lower.indexOf(openNeedle, pos);
+    if (start === -1) {
+      parts.push(html.slice(pos));
+      break;
+    }
+    const afterTag = lower[start + openNeedle.length];
+    if (!isTagBoundary(afterTag)) {
+      parts.push(html.slice(pos, start + openNeedle.length));
+      pos = start + openNeedle.length;
+      continue;
+    }
+    parts.push(html.slice(pos, start), " ");
+    const openEnd = lower.indexOf(">", start + openNeedle.length);
+    if (openEnd === -1) {
+      break;
+    }
+    const closeStart = lower.indexOf(closeNeedle, openEnd + 1);
+    if (closeStart === -1) {
+      break;
+    }
+    const closeEnd = lower.indexOf(">", closeStart + closeNeedle.length);
+    if (closeEnd === -1) {
+      break;
+    }
+    pos = closeEnd + 1;
+  }
+  return parts.join("");
+}
+
+function stripHtmlTags(html: string): string {
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < html.length) {
+    const lt = html.indexOf("<", pos);
+    if (lt === -1) {
+      parts.push(html.slice(pos));
+      break;
+    }
+    const gt = html.indexOf(">", lt + 1);
+    if (gt === -1) {
+      parts.push(html.slice(pos));
+      break;
+    }
+    parts.push(html.slice(pos, lt), " ");
+    pos = gt + 1;
+  }
+  return parts.join("");
+}
+
 /** A short, safe description of a body that is not JSON: never the raw page, at most one trimmed line. */
 export function describeNonJson(text: string, contentType: string): string {
-  const looksHtml = /html/i.test(contentType) || /^\s*<(?:!doctype|html|head|body)/i.test(text);
+  const sample = text.slice(0, DESCRIBE_SAMPLE_LIMIT);
+  const looksHtml = /html/i.test(contentType) || /^\s*<(?:!doctype|html|head|body)/i.test(sample);
   let snippet: string;
   if (looksHtml) {
-    const heading = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text) ?? /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(text);
-    snippet = heading?.[1] ?? text.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ");
+    const heading = extractHtmlTagText(sample, "title") ?? extractHtmlTagText(sample, "h1");
+    snippet = heading ?? stripHtmlTagBlocks(stripHtmlTagBlocks(sample, "script"), "style");
   } else {
-    snippet = text;
+    snippet = sample;
   }
-  const plain = oneLine(snippet.replace(/<[^>]*>/g, " "))
+  const plain = oneLine(stripHtmlTags(snippet))
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -265,7 +369,7 @@ export function describeNonJson(text: string, contentType: string): string {
     kind = "an HTML page";
   } else if (contentType !== "") {
     const mime = contentType.split(";")[0]?.trim() ?? "non-JSON";
-    if (plain === "" && text.trim() === "") {
+    if (plain === "" && sample.trim() === "") {
       kind = `an empty ${mime} body`;
     } else {
       const article = /^[aeiou]/i.test(mime) ? "an" : "a";
@@ -393,17 +497,18 @@ export class ApiClient {
     }
   }
 
-  private maybeRenewCookie(setCookie: ParsedCookie | null, requireAuth: boolean): void {
-    if (!requireAuth || setCookie === null || setCookie.cleared || setCookie.value === "") {
+  private maybeRenewCookie(setCookie: ParsedCookie | null, requireAuth: boolean, status: number): void {
+    if (this.currentSession?.mode !== "cookie") {
       return;
     }
-    if (this.currentSession?.mode === "cookie") {
-      this.currentSession = {
-        ...this.currentSession,
-        cookieName: setCookie.name,
-        cookieValue: setCookie.value,
-      };
+    if (!requireAuth || status < 200 || status >= 300 || setCookie === null || setCookie.cleared || setCookie.value === "") {
+      return;
     }
+    this.currentSession = {
+      ...this.currentSession,
+      cookieName: setCookie.name,
+      cookieValue: setCookie.value,
+    };
     this.onCookieRenewed?.({ name: setCookie.name, value: setCookie.value });
   }
 
@@ -478,7 +583,7 @@ export class ApiClient {
         }
         throw this.rejectRedirect(response.status, response.headers.get("location"), url);
       }
-      const responseHeaders: Record<string, string> = {};
+      const responseHeaders: Record<string, string> = Object.create(null) as Record<string, string>;
       response.headers.forEach((value, key) => {
         responseHeaders[key.toLowerCase()] = value;
       });
@@ -572,11 +677,20 @@ export class ApiClient {
     if (signal?.aborted === true && timeout?.aborted !== true) {
       return new CliError(`${method} ${url} was aborted`, { exitCode: EXIT_RUNTIME });
     }
-    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+    if (timeout?.aborted === true || (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"))) {
       return new CliError(`${method} ${url} timed out after ${this.timeoutMs} ms`, { exitCode: EXIT_RUNTIME, retryable: true });
     }
     const cause = causeOf(err);
     const causeMessage = cause instanceof Error ? cause.message : "";
+    if (
+      (err instanceof TypeError && /invalid header|headers\.append/i.test(err.message)) ||
+      (cause instanceof TypeError && /invalid header|headers\.append/i.test(cause.message))
+    ) {
+      return new CliError(`Request to ${url} failed: Invalid HTTP header value`, {
+        exitCode: EXIT_RUNTIME,
+        retryable: false,
+      });
+    }
     if (/redirect/i.test(causeMessage)) {
       const message =
         `The server answered with a redirect. ${PROGRAM} never follows redirects, so credentials cannot be sent to another ` +
@@ -657,7 +771,7 @@ export class ApiClient {
         throw err;
       }
     }
-    this.maybeRenewCookie(raw.setCookie, requireAuth);
+    this.maybeRenewCookie(raw.setCookie, requireAuth, raw.status);
     return this.finish<T>(raw, method, path, allowStatuses);
   }
 
@@ -731,7 +845,6 @@ export class ApiClient {
       ? (retryAfterSeconds(raw.headers["retry-after"]) ?? retryAfterFromBody(body["retry_after"]))
       : null;
     const wait = raw.status === 429 ? parsedWait : null;
-    const payload = raw.status === 429 && wait !== null && body["retry_after"] === undefined ? { ...body, retry_after: wait } : body;
     const cleanDetail = oneLine(detail);
     const advice = wait === null || /\b(?:retry|try again)\s+in\b/i.test(cleanDetail) ? "" : ` Try again in ${wait} s.`;
     const bareHumanError =
@@ -742,6 +855,16 @@ export class ApiClient {
     const headline = bareHumanError
       ? `${prefix} ${raw.status}: ${errCode}${advice}`
       : `${prefix} ${raw.status} (${errCode}): ${cleanDetail}${advice}`;
+    const payload: JsonObject = {
+      ...body,
+      status: raw.status,
+      ...(parsedWait !== null ? { retry_after: parsedWait } : {}),
+      ...(bareHumanError
+        ? { server_error: rawError, error: `http_${raw.status}` }
+        : rawError === undefined
+          ? { error: `http_${raw.status}` }
+          : {}),
+    };
     return new CliError(headline, {
       exitCode: exitCodeForStatus(raw.status),
       payload,
@@ -793,12 +916,35 @@ export class ApiClient {
     timeoutMs: number = DEFAULT_WAIT_LIVE_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<WaitLiveResult> {
-    const startedAt = Date.now();
-    const deadline = startedAt + Math.max(0, timeoutMs);
+    const boundedMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_WAIT_LIVE_TIMEOUT_MS;
+    const startedAt = performance.now();
+    const deadline = startedAt + boundedMs;
     const wanted = communities !== undefined && communities.length > 0 ? new Set(communities) : null;
     const isAborted = (): boolean => signal?.aborted === true;
 
-    let latest = await this.communities(signal);
+    const createBudgetSignal = (remainingMs: number): { budget: AbortSignal; combined: AbortSignal } => {
+      const budget = AbortSignal.timeout(Math.max(1, Math.ceil(remainingMs)));
+      return { budget, combined: signal === undefined ? budget : AbortSignal.any([signal, budget]) };
+    };
+
+    let latest: CommunityView[];
+    if (boundedMs > 0) {
+      const initial = createBudgetSignal(boundedMs);
+      try {
+        latest = await this.communities(initial.combined);
+      } catch (err) {
+        if (initial.budget.aborted && !isAborted()) {
+          throw new CliError(`GET ${this.buildUrl("/api/communities", undefined)} timed out after ${boundedMs} ms`, {
+            exitCode: EXIT_RUNTIME,
+            retryable: true,
+          });
+        }
+        throw err;
+      }
+    } else {
+      latest = await this.communities(signal);
+    }
+
     const select = (list: readonly CommunityView[]): CommunityView[] =>
       wanted === null ? [...list] : list.filter((item) => wanted.has(item.id));
     const stillCatchingUp = (list: readonly CommunityView[]): boolean =>
@@ -806,7 +952,7 @@ export class ApiClient {
 
     let targets = select(latest);
     while (targets.length > 0 && stillCatchingUp(targets)) {
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       if (remaining <= 0 || isAborted()) {
         break;
       }
@@ -818,23 +964,87 @@ export class ApiClient {
         }
         throw err;
       }
-      latest = await this.communities(signal);
+      const pollRemaining = deadline - performance.now();
+      if (pollRemaining <= 0 || isAborted()) {
+        break;
+      }
+      const poll = createBudgetSignal(pollRemaining);
+      try {
+        latest = await this.communities(poll.combined);
+      } catch (err) {
+        if (poll.budget.aborted && !isAborted()) {
+          break;
+        }
+        throw err;
+      }
       targets = select(latest);
     }
 
-    const statuses: Record<string, LinkState> = {};
+    const statuses: Record<string, LinkState> = Object.create(null) as Record<string, LinkState>;
     for (const item of targets) {
       statuses[item.id] = item.status;
     }
-    const allLive = targets.every((item) => item.status === "live");
-    const timedOut = stillCatchingUp(targets) && Date.now() >= deadline;
+    const allLive =
+      targets.length > 0 &&
+      (wanted === null || targets.length === wanted.size) &&
+      targets.every((item) => item.status === "live");
+    const timedOut = stillCatchingUp(targets) && performance.now() >= deadline;
     return {
       communities: latest,
       statuses,
       allLive,
-      waitedMs: Math.max(0, Date.now() - startedAt),
+      waitedMs: Math.max(0, Math.round(performance.now() - startedAt)),
       timedOut,
     };
+  }
+
+  private async readNonSseSnippet(response: Response, signal?: AbortSignal): Promise<string> {
+    if (response.body === null) {
+      return "";
+    }
+    const maxBytes = 8192;
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const deadline = performance.now() + Math.min(this.timeoutMs, 250);
+    try {
+      while (total < maxBytes) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0 || signal?.aborted === true) {
+          break;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let step: { done: boolean; value?: unknown };
+        try {
+          step = await Promise.race([
+            reader.read(),
+            new Promise<{ done: true; value: undefined }>((resolve) => {
+              timer = setTimeout(() => resolve({ done: true, value: undefined }), remaining);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        }
+        if (step.done || !(step.value instanceof Uint8Array)) {
+          break;
+        }
+        const take = Math.min(step.value.byteLength, maxBytes - total);
+        chunks.push(Buffer.from(step.value.subarray(0, take)));
+        total += take;
+      }
+    } catch {
+      // Best-effort snippet; always cancel the stream and report the non-SSE response.
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore stream-cancel errors.
+      }
+      reader.releaseLock();
+    }
+    return new TextDecoder("utf-8").decode(Buffer.concat(chunks));
   }
 
   /**
@@ -857,19 +1067,30 @@ export class ApiClient {
       headers[name] = value;
     }
 
+    const handshakeController = new AbortController();
+    const handshakeTimer = setTimeout(() => {
+      handshakeController.abort(new DOMException("The operation timed out.", "TimeoutError"));
+    }, this.timeoutMs);
+    const fetchSignal =
+      options.signal === undefined
+        ? handshakeController.signal
+        : AbortSignal.any([options.signal, handshakeController.signal]);
+
     let response: Response;
     try {
       response = await this.fetchFn(url, {
         method: "GET",
         headers,
         redirect: "manual",
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        signal: fetchSignal,
       });
     } catch (err) {
-      if (options.signal?.aborted === true) {
+      if (options.signal?.aborted === true && !handshakeController.signal.aborted) {
         return;
       }
-      throw this.mapTransportError(err, "GET", url, options.signal);
+      throw this.mapTransportError(err, "GET", url, options.signal, handshakeController.signal);
+    } finally {
+      clearTimeout(handshakeTimer);
     }
 
     if (response.status >= 300 && response.status < 400) {
@@ -881,14 +1102,11 @@ export class ApiClient {
       throw this.rejectRedirect(response.status, response.headers.get("location"), url);
     }
 
-    const responseHeaders: Record<string, string> = {};
+    const responseHeaders: Record<string, string> = Object.create(null) as Record<string, string>;
     response.headers.forEach((value, key) => {
       responseHeaders[key.toLowerCase()] = value;
     });
     this.checkProtocolHeader(responseHeaders);
-    const preferredName = this.currentSession?.mode === "cookie" ? this.currentSession.cookieName : undefined;
-    const setCookie = parseSetCookie(response.headers, preferredName);
-    this.maybeRenewCookie(setCookie, true);
 
     if (!response.ok) {
       const bytes = await this.readBounded(response, url).catch(() => Buffer.alloc(0));
@@ -903,30 +1121,60 @@ export class ApiClient {
       throw this.buildHttpError({ status: response.status, statusText: response.statusText, headers: responseHeaders }, body);
     }
 
+    const contentType = responseHeaders["content-type"] ?? "";
+    if (!contentType.toLowerCase().includes("text/event-stream")) {
+      const snippet = await this.readNonSseSnippet(response, options.signal);
+      throw new CliError(
+        `Expected text/event-stream from GET /api/stream but received ${describeNonJson(snippet, contentType)}`,
+        { exitCode: EXIT_RUNTIME, retryable: true },
+      );
+    }
+
+    const preferredName = this.currentSession?.mode === "cookie" ? this.currentSession.cookieName : undefined;
+    const setCookie = parseSetCookie(response.headers, preferredName);
+    this.maybeRenewCookie(setCookie, true, response.status);
+
+    if (options.onOpen !== undefined) {
+      try {
+        await options.onOpen();
+      } catch (err) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore cancel errors when onOpen fails.
+        }
+        throw err;
+      }
+    }
+
     if (response.body === null) {
       return;
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8");
-    let buffer = "";
+    let pendingLineParts: string[] = [];
+    let pendingLineBytes = 0;
+    let skipLeadingLf = false;
     let eventName = "";
     let dataLines: string[] = [];
+    let eventDataBytes = 0;
 
     const flushEvent = (): StreamEvent | null => {
       if (eventName === "" || dataLines.length === 0) {
         eventName = "";
         dataLines = [];
+        eventDataBytes = 0;
         return null;
       }
       const ev = parseStreamFrame(eventName, dataLines.join("\n"));
       eventName = "";
       dataLines = [];
+      eventDataBytes = 0;
       return ev;
     };
 
-    const processLine = (rawLine: string): StreamEvent | null => {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const processLine = (line: string): StreamEvent | null => {
       if (line === "") {
         return flushEvent();
       }
@@ -941,7 +1189,22 @@ export class ApiClient {
       }
       if (field === "event") {
         eventName = value;
+        if (!KNOWN_SSE_EVENTS.has(eventName)) {
+          dataLines = [];
+          eventDataBytes = 0;
+        }
       } else if (field === "data") {
+        if (!KNOWN_SSE_EVENTS.has(eventName)) {
+          return null;
+        }
+        const addedBytes = (dataLines.length > 0 ? 1 : 0) + Buffer.byteLength(value, "utf8");
+        eventDataBytes += addedBytes;
+        if (eventDataBytes > MAX_SSE_EVENT_BYTES) {
+          throw new CliError(`SSE stream event exceeded ${MAX_SSE_EVENT_BYTES} bytes`, {
+            exitCode: EXIT_RUNTIME,
+            retryable: true,
+          });
+        }
         dataLines.push(value);
       }
       return null;
@@ -961,27 +1224,73 @@ export class ApiClient {
         if (step.done) {
           break;
         }
-        buffer += decoder.decode(step.value, { stream: true });
-        for (;;) {
-          const nl = buffer.indexOf("\n");
-          if (nl === -1) {
+        const chunkText = decoder.decode(step.value, { stream: true });
+        let pos = 0;
+        if (skipLeadingLf && chunkText.startsWith("\n")) {
+          pos = 1;
+        }
+        skipLeadingLf = false;
+
+        while (pos < chunkText.length) {
+          const lf = chunkText.indexOf("\n", pos);
+          const cr = chunkText.indexOf("\r", pos);
+          if (lf === -1 && cr === -1) {
+            const rest = chunkText.slice(pos);
+            pendingLineBytes += Buffer.byteLength(rest, "utf8");
+            if (pendingLineBytes > MAX_SSE_LINE_BYTES) {
+              throw new CliError(`SSE stream line exceeded ${MAX_SSE_LINE_BYTES} bytes`, {
+                exitCode: EXIT_RUNTIME,
+                retryable: true,
+              });
+            }
+            pendingLineParts.push(rest);
             break;
           }
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
+          const end = cr !== -1 && (lf === -1 || cr < lf) ? cr : lf;
+          const segment = chunkText.slice(pos, end);
+          const lineBytes = pendingLineBytes + Buffer.byteLength(segment, "utf8");
+          if (lineBytes > MAX_SSE_LINE_BYTES) {
+            throw new CliError(`SSE stream line exceeded ${MAX_SSE_LINE_BYTES} bytes`, {
+              exitCode: EXIT_RUNTIME,
+              retryable: true,
+            });
+          }
+          const line = pendingLineParts.length === 0 ? segment : `${pendingLineParts.join("")}${segment}`;
+          pendingLineParts = [];
+          pendingLineBytes = 0;
+
+          if (end === cr) {
+            if (cr + 1 < chunkText.length) {
+              pos = chunkText[cr + 1] === "\n" ? cr + 2 : cr + 1;
+            } else {
+              skipLeadingLf = true;
+              pos = cr + 1;
+            }
+          } else {
+            pos = lf + 1;
+          }
+
           const ev = processLine(line);
           if (ev !== null) {
             yield ev;
           }
         }
       }
-      const tail = buffer + decoder.decode();
-      if (tail !== "") {
-        for (const line of tail.split("\n")) {
-          const ev = processLine(line);
-          if (ev !== null) {
-            yield ev;
-          }
+      const trailing = decoder.decode();
+      if (trailing !== "") {
+        pendingLineBytes += Buffer.byteLength(trailing, "utf8");
+        if (pendingLineBytes > MAX_SSE_LINE_BYTES) {
+          throw new CliError(`SSE stream line exceeded ${MAX_SSE_LINE_BYTES} bytes`, {
+            exitCode: EXIT_RUNTIME,
+            retryable: true,
+          });
+        }
+        pendingLineParts.push(trailing);
+      }
+      if (pendingLineParts.length > 0) {
+        const ev = processLine(pendingLineParts.join(""));
+        if (ev !== null) {
+          yield ev;
         }
       }
       const finalEvent = flushEvent();

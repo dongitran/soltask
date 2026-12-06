@@ -43,14 +43,23 @@ export function outRaw(text: string): void {
   current().stdout.write(stdoutIsTty() ? stripControls(text) : text);
 }
 
+const JSON_C1_CONTROLS = /[\u007f-\u009f]/g;
+
+function stringifySafeJson(data: unknown, indent?: number): string {
+  return JSON.stringify(data, null, indent).replace(
+    JSON_C1_CONTROLS,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 /** Pretty-printed JSON document followed by a newline. */
 export function emitJson(data: unknown): void {
-  current().stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+  current().stdout.write(`${stringifySafeJson(data, 2)}\n`);
 }
 
 /** Single-line JSON record followed by a newline (NDJSON), for realtime streaming output. */
 export function emitJsonLine(data: unknown): void {
-  current().stdout.write(`${JSON.stringify(data)}\n`);
+  current().stdout.write(`${stringifySafeJson(data)}\n`);
 }
 
 export function displayText(value: unknown): string {
@@ -95,5 +104,5 @@ export function formatTimestamp(value: unknown): string {
   if (value === null || value === undefined) {
     return "-";
   }
-  return typeof value === "string" ? value : displayText(value);
+  return displayText(value);
 }

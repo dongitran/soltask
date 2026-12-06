@@ -1,0 +1,232 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ALLOWED_EMAIL_DOMAINS,
+  ALLOWED_EMAILS,
+  ALLOWED_HOSTS,
+  decodeText,
+  fold,
+  isAiToolPath,
+  loadDenylist,
+  main,
+  maskPath,
+  parseDenylist,
+  readTarball,
+  scanDenylist,
+  scanGitLog,
+  scanLockfile,
+  scanPath,
+  scanText,
+  tarballFiles,
+} from "../scripts/check-neutrality.mjs";
+
+// Every string the guard must flag is constructed dynamically so this test file itself stays clean.
+const url = (host: string, path = "/x"): string => `${"https:"}//${host}${path}`;
+const plainUrl = (host: string): string => `${"http:"}//${host}`;
+const ip = (...octets: number[]): string => octets.join(".");
+const email = (user: string, domain: string): string => `${user}${"@"}${domain}`;
+const homePath = (...parts: string[]): string => ["", "home", ...parts].join("/");
+const ai = (...parts: string[]): string => parts.join("");
+const foreignHost = (): string => ["intranet", "test-host", "net"].join(".");
+const foreignMail = (): string => ["mail", "test-corp", "net"].join(".");
+const rules = (text: string): string[] => scanText(text, "f.txt").map((item) => String(item.rule));
+
+function tarEntry(name: string, body: string | Buffer, type = "0"): Buffer {
+  const header = Buffer.alloc(512);
+  const content = Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8");
+  header.write(name, 0, Math.min(100, name.length), "utf8");
+  header.write("0000644\0", 100, "utf8");
+  header.write(`${content.length.toString(8).padStart(11, "0")}\0`, 124, "utf8");
+  header.write(type, 156, 1, "utf8");
+  const padded = Buffer.alloc(Math.ceil(content.length / 512) * 512);
+  content.copy(padded);
+  return Buffer.concat([header, padded]);
+}
+
+function makeTarGz(entries: Array<[string, string | Buffer, string?]>): Buffer {
+  return gzipSync(Buffer.concat([...entries.map(([name, body, type]) => tarEntry(name, body, type)), Buffer.alloc(1024)]));
+}
+
+const tempDirs: string[] = [];
+function mkTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "soltask-neutrality-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("scanText", () => {
+  it("flags non-loopback IPv4 addresses while allowing loopback and version strings", () => {
+    expect(rules(`host ${ip(10, 1, 2, 3)}:8080`)).toEqual(["ipv4"]);
+    expect(rules(`host ${ip(192, 168, 1, 10)}`)).toEqual(["ipv4"]);
+    expect(rules("127.0.0.1 127.1.2.3 0.0.0.0 255.255.255.255")).toEqual([]);
+    expect(rules("v10.1.2.3 version 1.2.3 999.1.1.1")).toEqual([]);
+  });
+
+  it("allows only soltask repository on github.com and allowed hosts", () => {
+    for (const host of ALLOWED_HOSTS) {
+      expect(rules(url(host))).toEqual([]);
+    }
+    expect(rules(url("github.com", "/dongitran/soltask"))).toEqual([]);
+    expect(rules(url("github.com", "/dongitran/soltask/issues"))).toEqual([]);
+    expect(rules(url("github.com", "/dongitran/other-repo"))).toEqual(["url-host"]);
+    expect(rules(url("github.com", "/dongitran/soltask/../../other/repo"))).toEqual(["url-host"]);
+    expect(rules(url(foreignHost()))).toEqual(["url-host"]);
+    expect(rules(plainUrl("[::1]:8080/"))).toEqual([]);
+    expect(rules(`//${foreignHost()}/x`)).toEqual(["url-host"]);
+  });
+
+  it("allows permitted maintainer/example emails and flags foreign emails", () => {
+    for (const domain of ALLOWED_EMAIL_DOMAINS) {
+      expect(rules(email("dev", domain))).toEqual([]);
+    }
+    for (const allowed of ALLOWED_EMAILS) {
+      expect(rules(`Author <${allowed}>`)).toEqual([]);
+    }
+    expect(rules(`contact ${email("someone", foreignMail())}`)).toEqual(["email"]);
+  });
+
+  it("flags home paths except soltask own config dir and generic ~/.config", () => {
+    expect(rules(`cd ${homePath("someone", "project")}`)).toEqual(["home-path"]);
+    expect(rules(["~", ".config", "other-tool"].join("/"))).toEqual(["home-path"]);
+    expect(rules(["~", ".config", "soltask", "config.json"].join("/"))).toEqual([]);
+    expect(rules(["~", ".config", "soltask-neutrality", "denylist.txt"].join("/"))).toEqual([]);
+    expect(rules(["~", ".config"].join("/"))).toEqual([]);
+  });
+
+  it("flags private key blocks, generic tokens, and Nostr nsec secret keys", () => {
+    expect(rules(["-----BEGIN", "PRIVATE", "KEY-----"].join(" "))).toEqual(["private-key"]);
+    expect(rules(`key = tok_${"a1".repeat(20)}`)).toEqual(["token-like"]);
+    const syntheticNsec = `${"nsec"}1${"q".repeat(58)}`;
+    expect(rules(`secret=${syntheticNsec}`)).toEqual(["token-like"]);
+    expect(rules("tok_example123 nsec1short")).toEqual([]);
+  });
+
+  it("flags AI tool names, invisible-char evasions, and co-author trailers", () => {
+    const name = ai("cla", "ude");
+    expect(rules(`made with ${name}`)).toEqual(["ai-attribution"]);
+    expect(rules(`${name.slice(0, 2)}\u200b${name.slice(2)}`)).toEqual(["ai-attribution"]);
+    expect(rules(`${["Co", "Authored", "By"].join("-")}: Someone`)).toEqual(["ai-attribution"]);
+    expect(rules(`${["Gener", "ated"].join("")} by an AI assistant`)).toEqual(["ai-attribution"]);
+  });
+});
+
+describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
+  it("flags AI tool paths and normalizes text folding", () => {
+    expect(isAiToolPath(`${[".cla", "ude"].join("")}/settings.json`)).toBe(true);
+    expect(scanPath(["AGE", "NTS.md"].join(""))).toHaveLength(1);
+    expect(scanPath("src/cli.ts")).toEqual([]);
+    expect(fold("c\u0301la\u200bude")).toBe(ai("cla", "ude"));
+  });
+
+  it("parses, loads, scans, and masks denylist patterns", () => {
+    expect(parseDenylist("# comment\n\n SecretWord \n")).toEqual(["secretword"]);
+    expect(scanDenylist("line 1\nhas s\u200becretword here", ["secretword"], "a.txt")).toEqual([
+      { rule: "denylist", path: "a.txt", line: 2, entry: 1 },
+    ]);
+    expect(maskPath("dir/SecretWord/file.ts", ["secretword"])).toBe("dir/***/file.ts");
+
+    const home = mkTempDir();
+    const denyDir = join(home, ".config", "soltask-neutrality");
+    mkdirSync(denyDir, { recursive: true });
+    const denyFile = join(denyDir, "denylist.txt");
+    writeFileSync(denyFile, "forbidden-term\n");
+    if (process.platform !== "win32") {
+      chmodSync(denyFile, 0o600);
+    }
+    expect(loadDenylist({ env: {}, home })).toMatchObject({ patterns: ["forbidden-term"], source: denyFile });
+    expect(loadDenylist({ env: { NEUTRALITY_DENYLIST: "envterm\n" }, home })).toEqual({
+      patterns: ["envterm"],
+      source: "NEUTRALITY_DENYLIST",
+    });
+  });
+
+  it("validates lockfile resolved registry URLs and decodes UTF-16/binary buffers", () => {
+    const cleanLock = JSON.stringify({
+      packages: { "node_modules/x": { version: "1.0.0", resolved: "https://registry.npmjs.org/x/-/x-1.0.0.tgz" } },
+    });
+    expect(scanLockfile(cleanLock)).toEqual([]);
+    const badLock = JSON.stringify({
+      packages: { "node_modules/x": { version: "1.0.0", resolved: url(foreignHost(), "/x.tgz") } },
+    });
+    expect(scanLockfile(badLock).map((f) => f.rule)).toContain("lock-registry");
+    expect(scanLockfile("{bad json").map((f) => f.rule)).toEqual(["lock-registry"]);
+
+    expect(decodeText(Buffer.from([0xff, 0xfe, 0x61, 0x00]))).toBe("a");
+    expect(decodeText(Buffer.from([0xfe, 0xff, 0x00, 0x61]))).toBe("a");
+    expect(decodeText(Buffer.from([0x00, 0x01, 0x02]))).toBeNull();
+  });
+
+  it("scans git log records and ignores bot release-note links", () => {
+    const bot = { id: "abc1234", text: ["abc1234", "dependabot[bot]", "noreply@github.com", "", `See ${url(foreignHost())}`].join("\n") };
+    expect(scanGitLog([bot])).toEqual([]);
+    const human = { id: "def5678", text: ["def5678", "Dev", "dev@example.com", "", `See ${url(foreignHost())}`].join("\n") };
+    expect(scanGitLog([human]).map((f: { rule: string }) => f.rule)).toEqual(["url-host"]);
+  });
+
+  it("reads tarballs in memory and flags symlinks or unsafe paths", () => {
+    const gz = makeTarGz([
+      ["package/README.md", "# soltask\n"],
+      ["package/link", "/etc/passwd", "2"],
+      ["outside.txt", "escape"],
+    ]);
+    expect(readTarball(gz)).toHaveLength(3);
+    const files = tarballFiles(gz);
+    expect(files.some((f) => f.symlink)).toBe(true);
+    expect(files.some((f) => f.unsafe)).toBe(true);
+  });
+
+  it("runs main() cleanly in structural-only mode, fails closed without denylist, and checks message files", () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dir = mkTempDir();
+    writeFileSync(join(dir, "clean.txt"), "hello world\n");
+
+    expect(main(["--unknown"], {}, dir)).toBe(2);
+    expect(main(["--history", "--staged"], {}, dir)).toBe(2);
+    expect(main([], { HOME: dir }, dir)).toBe(1);
+    expect(main(["--structural-only"], {}, dir)).toBe(0);
+
+    const cleanGitEnv = {
+      GIT_AUTHOR_NAME: "dongitran",
+      GIT_AUTHOR_EMAIL: "thiendong.iuh@gmail.com",
+      GIT_COMMITTER_NAME: "dongitran",
+      GIT_COMMITTER_EMAIL: "thiendong.iuh@gmail.com",
+    };
+    const msgFile = join(dir, "COMMIT_EDITMSG");
+    writeFileSync(msgFile, "feat(auth): add session login\n");
+    expect(main(["--message-file", msgFile, "--structural-only"], cleanGitEnv, dir)).toBe(0);
+
+    writeFileSync(msgFile, `feat: add ${"nsec"}1${"q".repeat(58)}\n`);
+    expect(main(["--message-file", msgFile, "--structural-only"], cleanGitEnv, dir)).toBe(1);
+
+    // Symlink in working dir is caught.
+    symlinkSync(join(dir, "clean.txt"), join(dir, "sym.txt"));
+    expect(main(["--structural-only"], {}, dir)).toBe(1);
+
+    // Git history mode inside a tiny temp repo.
+    const repo = mkTempDir();
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "dongitran"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "thiendong.iuh@gmail.com"], { cwd: repo });
+    writeFileSync(join(repo, "ok.txt"), "neutral\n");
+    execFileSync("git", ["add", "ok.txt"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "chore: init"], { cwd: repo });
+    expect(main(["--structural-only", "--history"], {}, repo)).toBe(0);
+    expect(logSpy).toHaveBeenCalled();
+    expect(errSpy).toHaveBeenCalled();
+  });
+});

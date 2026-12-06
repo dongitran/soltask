@@ -1,0 +1,45 @@
+name: Bug report
+description: Something does not work as documented
+labels:
+  - bug
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can it be reproduced?
+      description: The soltask command, flags, and minimal steps. Replace real server URLs with https://board.example.com and never include secret keys, session cookies, or unlock keys.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: soltask version
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+      placeholder: v22.0.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Linux / macOS / Windows
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      description: Command stdout/stderr. Remove secret keys, cookies, unlock keys, tokens, and private server addresses first.
+      render: text

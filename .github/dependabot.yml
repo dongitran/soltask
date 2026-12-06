@@ -1,0 +1,72 @@
+# Dependabot version updates. Security updates open immediately without cooldown;
+# they are bundled by the `security` group below and still respect `ignore` rules.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    # Wait a week before proposing an action update so compromised releases can be yanked.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci(deps)
+    # Group minor and patch action bumps; keep major action upgrades as individual PRs.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    # Update version ranges only when needed so lockfile refreshes avoid unnecessary manifest churn.
+    versioning-strategy: increase-if-necessary
+    commit-message:
+      prefix: chore(deps)
+      prefix-development: chore(deps-dev)
+    # Order matters: Dependabot assigns each update to the first matching group.
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      # vitest and @vitest/coverage-v8 pin exact matching peer versions and must bump together.
+      vitest:
+        patterns:
+          - vitest
+          - "@vitest/*"
+        update-types:
+          - major
+          - minor
+          - patch
+      typescript-eslint:
+        patterns:
+          - typescript-eslint
+          - "@typescript-eslint/*"
+      dev-tooling:
+        dependency-type: development
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # Hold TypeScript on 5.9.x until typescript-eslint drops its <6.1.0 peer dependency cap.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
+      # Review future @types/node major bumps deliberately against engines.node (>=22) and CI Node versions.
+      - dependency-name: "@types/node"
+        update-types:
+          - version-update:semver-major

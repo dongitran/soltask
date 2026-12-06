@@ -1,0 +1,166 @@
+import { describe, expect, it } from "vitest";
+import {
+  CliError,
+  EXIT_AUTH,
+  EXIT_CONFLICT,
+  EXIT_OK,
+  EXIT_RUNTIME,
+  EXIT_VALIDATION,
+  EXIT_WATCH_STOPPED,
+  errorToJson,
+  exitCodeForStatus,
+} from "../src/errors.js";
+import {
+  displayText,
+  emitJson,
+  emitJsonLine,
+  errOut,
+  formatTable,
+  formatTimestamp,
+  out,
+  outRaw,
+  stdoutIsTty,
+  withOutputSinks,
+} from "../src/output.js";
+import {
+  asArray,
+  asObject,
+  asString,
+  cellText,
+  errorCode,
+  errorMessage,
+  formatRelativeAge,
+  hasDisallowedControls,
+  isObject,
+  nonEmptyString,
+  oneLine,
+  parsePositiveInt,
+  splitCsvList,
+  stringList,
+  stripControls,
+  truncate,
+  utcNowIso,
+} from "../src/util.js";
+import { PROGRAM, PROTOCOL_VERSION, VERSION } from "../src/version.js";
+
+describe("version", () => {
+  it("exports program metadata matching package.json", () => {
+    expect(PROGRAM).toBe("soltask");
+    expect(VERSION).toMatch(/^\d+\.\d+\.\d+/);
+    expect(PROTOCOL_VERSION).toBe(1);
+  });
+});
+
+describe("errors", () => {
+  it("maps HTTP statuses to CLI exit codes and formats structured JSON errors", () => {
+    expect(EXIT_OK).toBe(0);
+    expect(EXIT_WATCH_STOPPED).toBe(5);
+    expect(exitCodeForStatus(401)).toBe(EXIT_AUTH);
+    expect(exitCodeForStatus(403)).toBe(EXIT_AUTH);
+    expect(exitCodeForStatus(409)).toBe(EXIT_CONFLICT);
+    expect(exitCodeForStatus(428)).toBe(EXIT_CONFLICT);
+    expect(exitCodeForStatus(400)).toBe(EXIT_VALIDATION);
+    expect(exitCodeForStatus(422)).toBe(EXIT_VALIDATION);
+    expect(exitCodeForStatus(500)).toBe(EXIT_RUNTIME);
+
+    const err = new CliError("Something failed", { exitCode: EXIT_CONFLICT, retryable: true, retryAfter: 5 });
+    expect(err.retryable).toBe(true);
+    expect(err.retryAfter).toBe(5);
+    expect(errorToJson(err)).toEqual({
+      ok: false,
+      error: "cli_error",
+      message: "Something failed",
+      exit_code: EXIT_CONFLICT,
+    });
+
+    const withCustom = new CliError("Nope", { payload: { error: "   ", detail: 1 }, exitCode: EXIT_VALIDATION });
+    expect(errorToJson(withCustom)).toEqual({
+      ok: false,
+      error: "cli_error",
+      detail: 1,
+      message: "Nope",
+      exit_code: EXIT_VALIDATION,
+    });
+  });
+});
+
+describe("util", () => {
+  it("handles JSON guards, list parsing, control characters, and truncation", () => {
+    expect(isObject({ a: 1 })).toBe(true);
+    expect(isObject([1])).toBe(false);
+    expect(isObject(null)).toBe(false);
+    expect(asObject("x")).toEqual({});
+    expect(asArray("x")).toEqual([]);
+    expect(asString(1)).toBeUndefined();
+    expect(asString("ok")).toBe("ok");
+    expect(nonEmptyString("  hi  ")).toBe("hi");
+    expect(nonEmptyString("   ")).toBeUndefined();
+    expect(nonEmptyString(42)).toBeUndefined();
+    expect(stringList(["a", 1, "b"])).toEqual(["a", "b"]);
+    expect(cellText(null)).toBe("-");
+    expect(cellText(undefined, "n/a")).toBe("n/a");
+    expect(cellText(12)).toBe("12");
+    expect(cellText({ a: 1 })).toBe('{"a":1}');
+    expect(utcNowIso(new Date("2026-06-01T12:34:56.789Z"))).toBe("2026-06-01T12:34:56Z");
+    expect(splitCsvList(["a, b", "b,c", " ", ""])).toEqual(["a", "b", "c"]);
+    expect(oneLine("hi\n\x1b[31mred")).toBe("hi  [31mred");
+    expect(stripControls("ok\n\t\x1b[31m")).toBe("ok\n\t[31m");
+    expect(hasDisallowedControls("ok\n\t")).toBe(false);
+    expect(hasDisallowedControls("bad\x07")).toBe(true);
+    expect(truncate("abcdef", 4)).toBe("abc\u2026");
+    expect(truncate("abc", 4)).toBe("abc");
+    expect(errorCode({ code: "ENOENT" })).toBe("ENOENT");
+    expect(errorCode("no")).toBeUndefined();
+    expect(errorMessage(new Error("boom"))).toBe("boom");
+    expect(errorMessage("raw")).toBe("raw");
+  });
+
+  it("parses positive integers and formats relative ages", () => {
+    expect(parsePositiveInt("limit", "42")).toBe(42);
+    expect(() => parsePositiveInt("limit", "0")).toThrow(/positive whole number/);
+    expect(() => parsePositiveInt("limit", "-5")).toThrow(/positive whole number/);
+    expect(() => parsePositiveInt("limit", "1.5")).toThrow(/positive whole number/);
+    expect(() => parsePositiveInt("limit", "abc")).toThrow(/positive whole number/);
+
+    const now = 1_700_000_000;
+    expect(formatRelativeAge(now - 2, now)).toBe("just now");
+    expect(formatRelativeAge(now + 10, now)).toBe("just now");
+    expect(formatRelativeAge(now - 30, now)).toBe("30s ago");
+    expect(formatRelativeAge(now - 180, now)).toBe("3m ago");
+    expect(formatRelativeAge(now - 7200, now)).toBe("2h ago");
+    expect(formatRelativeAge(now - 172_800, now)).toBe("2d ago");
+    expect(formatRelativeAge(Number.NaN, now)).toBe("-");
+  });
+});
+
+describe("output", () => {
+  it("routes stdout/stderr through AsyncLocalStorage sinks and formats tables/timestamps", () => {
+    const stdoutBuf: string[] = [];
+    const stderrBuf: string[] = [];
+    withOutputSinks(
+      {
+        stdout: { write: (c) => stdoutBuf.push(c), isTTY: true },
+        stderr: { write: (c) => stderrBuf.push(c) },
+      },
+      () => {
+        expect(stdoutIsTty()).toBe(true);
+        out("hello");
+        errOut("warn");
+        outRaw("clean\x07!");
+        emitJson({ a: 1 });
+        emitJsonLine({ b: 2 });
+      },
+    );
+    expect(stdoutBuf).toEqual(["hello\n", "clean!", '{\n  "a": 1\n}\n', '{"b":2}\n']);
+    expect(stderrBuf).toEqual(["warn\n"]);
+
+    expect(displayText("a\nb")).toBe("a b");
+    expect(formatTable(["COL1", "COL2"], [["a", "b"], ["longer", 42]])).toBe(
+      ["COL1    COL2", "------  ----", "a       b", "longer  42"].join("\n"),
+    );
+    expect(formatTimestamp(1_700_000_000)).toBe("2023-11-14 22:13:20Z");
+    expect(formatTimestamp(null)).toBe("-");
+    expect(formatTimestamp("custom")).toBe("custom");
+    expect(formatTimestamp({ k: 1 })).toBe('{"k":1}');
+  });
+});

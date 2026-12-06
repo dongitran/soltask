@@ -31,6 +31,14 @@ export const OPEN_COLUMNS: readonly ColumnId[] = ["queued", "working", "needs", 
 
 export const PRIORITIES: readonly Priority[] = ["low", "normal", "high", "urgent"];
 
+/** Maximum UTF-8 byte length accepted for a Nostr event body. */
+export const MAX_EVENT_CONTENT_BYTES = 65_536;
+
+/** UTF-8 byte length of `text`. */
+export function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
 export const TEMPLATES = {
   brainstorm: {
     id: "brainstorm",
@@ -329,7 +337,7 @@ export function templateOf(entry: string, slug: string): TemplateId {
   if (slug === "hackathons" && entry === "hackathon-lead") {
     return "hackathons";
   }
-  return BY_ENTRY[entry] ?? "ask";
+  return Object.hasOwn(BY_ENTRY, entry) ? (BY_ENTRY[entry] ?? "ask") : "ask";
 }
 
 export const HACKATHON_DRAFTER_HINT = "Mention one drafter in your message, @BA Agent or @Tech Agent.";
@@ -371,9 +379,14 @@ export function splitDraftBody(text = ""): { title: string; body: string } {
   return { title, body: rest.join("\n").trim() };
 }
 
-/** Generates a 16-character base64url draft ID matching `/^[\w-]{16}$/`. */
+/** Generates a 16-character base64url draft ID matching `/^[\w-]{16}$/` that never starts with `-`. */
 export function generateDraftId(): string {
-  return randomBytes(12).toString("base64url");
+  for (;;) {
+    const id = randomBytes(12).toString("base64url");
+    if (!id.startsWith("-")) {
+      return id;
+    }
+  }
 }
 
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -759,7 +772,7 @@ export function preflightNewTask(input: PreflightNewTaskInput): PreflightNewTask
   }
 
   const delivery = input.delivery;
-  const workflow = input.kind !== undefined ? TASK_KINDS[input.kind] : undefined;
+  const workflow = input.kind !== undefined && Object.hasOwn(TASK_KINDS, input.kind) ? TASK_KINDS[input.kind] : undefined;
 
   let resolvedChannel: ChannelView | null = null;
   if (delivery !== undefined) {
@@ -783,6 +796,34 @@ export function preflightNewTask(input: PreflightNewTaskInput): PreflightNewTask
     blockers.push("Choose a task kind or channel.");
   }
 
+  const fixedChannel = workflow?.channel ?? null;
+  const fixedEntry = workflow?.entry ?? null;
+  if (delivery === undefined && workflow !== undefined && fixedChannel !== null && fixedEntry !== null) {
+    let fixedMismatch = false;
+    if (input.channel !== undefined && input.channel.trim() !== "") {
+      const rawCh = input.channel.trim();
+      const chSlug = rawCh.replace(/^#/, "").toLowerCase();
+      const channelMatches =
+        chSlug === fixedChannel.toLowerCase() || (resolvedChannel !== null && rawCh === resolvedChannel.id);
+      if (!channelMatches) {
+        fixedMismatch = true;
+      }
+    }
+    if (input.entry !== undefined && input.entry.trim() !== "") {
+      const wanted = input.entry.trim().replace(/^@/, "").toLowerCase();
+      const workflowAgent = input.agents.find((a) => a.id.toLowerCase() === fixedEntry.toLowerCase());
+      const entryMatches =
+        wanted === fixedEntry.toLowerCase() ||
+        wanted === (workflowAgent?.name ?? titleCaseId(fixedEntry)).toLowerCase();
+      if (!entryMatches) {
+        fixedMismatch = true;
+      }
+    }
+    if (fixedMismatch) {
+      blockers.push(`${workflow.name} uses its assigned lead in #${fixedChannel}.`);
+    }
+  }
+
   let entryId: string | undefined;
   let entryRule: string | undefined;
   if (resolvedChannel !== null) {
@@ -791,10 +832,10 @@ export function preflightNewTask(input: PreflightNewTaskInput): PreflightNewTask
 
     if (delivery !== undefined) {
       entryId = delivery.entry;
-      entryRule = resolvedChannel.people[entryId];
+      entryRule = Object.hasOwn(resolvedChannel.people, entryId) ? resolvedChannel.people[entryId] : undefined;
     } else if (workflow !== undefined && workflow.entry !== null) {
       entryId = workflow.entry;
-      entryRule = resolvedChannel.people[entryId];
+      entryRule = Object.hasOwn(resolvedChannel.people, entryId) ? resolvedChannel.people[entryId] : undefined;
     } else if (input.entry !== undefined && input.entry.trim() !== "") {
       const wanted = input.entry.trim().replace(/^@/, "").toLowerCase();
       const matchedAgent = input.agents.find((a) => a.id.toLowerCase() === wanted || a.name.toLowerCase() === wanted);

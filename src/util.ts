@@ -69,23 +69,24 @@ export function splitCsvList(items: readonly string[] | undefined): string[] {
   return result;
 }
 
-// C0 controls (except tab and newline when `keepLayout`), DEL and C1 controls. Server-provided text reaches a
-// terminal through these helpers, and a stray escape byte must not be able to rewrite the user's screen.
+// C0 controls (except tab and LF when `keepLayout`), DEL, C1 controls, and Unicode Bidi overrides/isolates.
+// Server-provided text reaches a terminal through these helpers, and stray escape/CR/Bidi bytes must not spoof output.
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
 const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f]/g;
+const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
-const CONTROL_KEEP_LAYOUT = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+const CONTROL_STRIP = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
 const CONTROL_KEEP_LAYOUT_TEST = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 
-/** One line of safe text: every control character, newlines included, becomes a space. */
+/** One line of safe text: Unicode Bidi controls are stripped and every C0/DEL/C1 control becomes a space. */
 export function oneLine(value: string): string {
-  return value.replace(CONTROL_ALL, " ");
+  return value.replace(BIDI_CONTROLS, "").replace(CONTROL_ALL, " ");
 }
 
-/** Multi-line text with only the dangerous control characters removed (tabs, newlines and CR stay). */
+/** Multi-line text with CRLF normalized to LF and all dangerous control/CR/Bidi characters removed (tabs and LF stay). */
 export function stripControls(value: string): string {
-  return value.replace(CONTROL_KEEP_LAYOUT, "");
+  return value.replace(/\r\n/g, "\n").replace(CONTROL_STRIP, "");
 }
 
 /** True when `value` contains any control character other than tab, LF or CR. */

@@ -10,6 +10,7 @@ import {
   findManifestProblems,
   findPackProblems,
   parseArguments,
+  resolveSmokeCommand,
   sanitizeNpmEnv,
 } from "../scripts/verify-package.mjs";
 
@@ -114,6 +115,38 @@ describe("findManifestProblems", () => {
     ]);
   });
 
+  it("flags non-empty optionalDependencies, peerDependencies, bundleDependencies, and bundledDependencies", () => {
+    expect(
+      findManifestProblems(
+        manifest({
+          optionalDependencies: {},
+          peerDependencies: {},
+          bundleDependencies: [],
+          bundledDependencies: false,
+        }),
+      ),
+    ).toEqual([]);
+
+    expect(findManifestProblems(manifest({ optionalDependencies: { opt: "1.0.0" } }))).toEqual([
+      "the package declares optionalDependencies: opt",
+    ]);
+    expect(findManifestProblems(manifest({ peerDependencies: { peer: "^1.0.0" } }))).toEqual([
+      "the package declares peerDependencies: peer",
+    ]);
+    expect(findManifestProblems(manifest({ bundleDependencies: ["bundled-pkg"] }))).toEqual([
+      "the package declares bundleDependencies: bundled-pkg",
+    ]);
+    expect(findManifestProblems(manifest({ bundleDependencies: true }))).toEqual([
+      "the package declares bundleDependencies: true",
+    ]);
+    expect(findManifestProblems(manifest({ bundledDependencies: ["bundled-pkg"] }))).toEqual([
+      "the package declares bundledDependencies: bundled-pkg",
+    ]);
+    expect(findManifestProblems(manifest({ bundledDependencies: true }))).toEqual([
+      "the package declares bundledDependencies: true",
+    ]);
+  });
+
   it.each(["preinstall", "install", "postinstall"])("flags a %s script", (name) => {
     expect(findManifestProblems(manifest({ scripts: { [name]: "node x.js" } }))).toEqual([`the package runs a ${name} script on install`]);
   });
@@ -168,6 +201,41 @@ describe("sanitizeNpmEnv", () => {
       npm_config_loglevel: "warn",
     });
     expect(sanitizeNpmEnv(["pack", "--dry-run", "--json"], dirty)).toEqual(dirty);
+  });
+});
+
+describe("resolveSmokeCommand", () => {
+  it("runs process.execPath directly on dist/index.js on Windows without shell:true when available", () => {
+    const winDirect = resolveSmokeCommand("C:\\tmp\\proj", ["--version"], {
+      isWin: true,
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+      hasEntry: true,
+    });
+    expect(winDirect.shell).toBe(false);
+    expect(winDirect.file).toBe("C:\\Program Files\\nodejs\\node.exe");
+    expect(winDirect.args[0]).toContain("soltask");
+    expect(winDirect.args[0]).toContain("index.js");
+    expect(winDirect.args[1]).toBe("--version");
+
+    // Fallback when entry script is absent quotes .cmd path safely
+    const winFallback = resolveSmokeCommand("C:\\my proj\\app", ["--help"], {
+      isWin: true,
+      execPath: "node.exe",
+      hasEntry: false,
+    });
+    expect(winFallback.shell).toBe(true);
+    expect(winFallback.file.startsWith('"')).toBe(true);
+    expect(winFallback.file.endsWith('"')).toBe(true);
+
+    // POSIX executes .bin/soltask directly without shell
+    const posix = resolveSmokeCommand("/tmp/proj", ["--version"], {
+      isWin: false,
+      execPath: "/usr/bin/node",
+      hasEntry: true,
+    });
+    expect(posix.shell).toBe(false);
+    expect(posix.file).toContain(".bin");
+    expect(posix.args).toEqual(["--version"]);
   });
 });
 

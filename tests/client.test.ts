@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ApiClient, UNLOCK_HEADER, describeNonJson, parseSetCookie, retryDelayMs } from "../src/client.js";
+import {
+  ApiClient,
+  MAX_SSE_EVENT_BYTES,
+  MAX_SSE_LINE_BYTES,
+  UNLOCK_HEADER,
+  describeNonJson,
+  parseSetCookie,
+  retryDelayMs,
+} from "../src/client.js";
 import type { SessionAuth } from "../src/config.js";
-import { CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
+import { CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from "../src/errors.js";
 import { withOutputSinks } from "../src/output.js";
 import type { StreamEvent, TaskListResponse } from "../src/types.js";
 import {
@@ -34,6 +42,24 @@ describe("client pure helpers", () => {
       value: "old",
       cleared: true,
     });
+    // Rejects invalid RFC 9110 cookie names or disallowed header characters in Set-Cookie
+    expect(parseSetCookie(["bad(name)=val; Path=/"])).toBeNull();
+    expect(parseSetCookie(["task_board_session_80=val\r\nInjected: 1; Path=/"])).toBeNull();
+    expect(parseSetCookie(["task_board_session_80=val\u00e9; Path=/"])).toBeNull();
+    // Proxy-safe mid-session renewal: when preferredName is provided, never fall back to unrelated proxy cookies
+    expect(parseSetCookie(["__cf_bm=proxy_tok; Path=/", "AWSALB=lb_tok; Path=/"], "task_board_session_3000")).toBeNull();
+    expect(
+      parseSetCookie(
+        ["__cf_bm=proxy_tok; Path=/", "task_board_session_4000=rotated; Path=/"],
+        "custom_session",
+      ),
+    ).toEqual({ name: "task_board_session_4000", value: "rotated", cleared: false });
+    // Initial login (preferredName omitted) still falls back to parsed[0]
+    expect(parseSetCookie(["custom_session=init_val; Path=/"])).toEqual({
+      name: "custom_session",
+      value: "init_val",
+      cleared: false,
+    });
     expect(parseSetCookie([])).toBeNull();
   });
 
@@ -51,6 +77,20 @@ describe("client pure helpers", () => {
     expect(describeNonJson("<html><body><script>bad()</script><p>Plain &amp; &lt;ok&gt;</p></body></html>", "text/html")).toBe(
       'an HTML page: "Plain & <ok>"',
     );
+    expect(describeNonJson("<html><body><style>body{color:red}</style><p>Styled</p></body></html>", "text/html")).toBe(
+      'an HTML page: "Styled"',
+    );
+    expect(describeNonJson("<html><body><titlebar>Not title</titlebar><p>Body</p></body></html>", "text/html")).toBe(
+      'an HTML page: "Not title Body"',
+    );
+    // Bounded 8192-char linear scan: hostile backtracking HTML cannot hang and tags past 8192 are ignored
+    const hostileStart = performance.now();
+    expect(describeNonJson(`${"<title>".repeat(50_000)}`, "text/html")).toContain("an HTML page");
+    expect(describeNonJson(`${"<title>".repeat(1000)}`, "text/html")).toBe("an HTML page");
+    expect(describeNonJson(`${"<script>".repeat(50_000)}`, "text/html")).toBe("an HTML page");
+    expect(describeNonJson(`${"<".repeat(200_000)}`, "text/html")).toContain("an HTML page");
+    expect(describeNonJson(`${" ".repeat(9000)}<title>Past Limit</title>`, "text/html")).toBe("an HTML page");
+    expect(performance.now() - hostileStart).toBeLessThan(200);
 
     // Mock Headers without getSetCookie uses fallback get("set-cookie")
     const legacyHeaders = {
@@ -109,16 +149,63 @@ describe("ApiClient against fake server", () => {
     expect(fake.lastRequest("GET", "/api/me")?.headers.cookie).toBe(`${fake.cookieName}=renewed_session_id_42`);
 
     // Bearer mode
-    const bearerClient = new ApiClient(fake.url, { mode: "bearer", source: "env", token: TEST_BEARER_TOKEN });
+    const bearerRenewed: Array<{ name: string; value: string }> = [];
+    const bearerClient = new ApiClient(
+      fake.url,
+      { mode: "bearer", source: "env", token: TEST_BEARER_TOKEN },
+      { onCookieRenewed: (cookie) => bearerRenewed.push(cookie) },
+    );
+    fake.state.scripted.set("GET /api/me", {
+      status: 200,
+      headers: { "set-cookie": `${fake.cookieName}=should_not_renew; Path=/` },
+      body: fake.state.me,
+    });
     const bearerMe = await bearerClient.me();
     expect(bearerMe.pubkey).toBe(me.pubkey);
     expect(fake.lastRequest("GET", "/api/me")?.headers.authorization).toBe(`Bearer ${TEST_BEARER_TOKEN}`);
+    expect(bearerRenewed).toEqual([]);
+
+    // Non-2xx responses (401/500/304) and non-2xx SSE responses must never renew cookies
+    renewed.length = 0;
+    const prevCookie = client.session?.mode === "cookie" ? client.session.cookieValue : "";
+    fake.state.scripted.set("GET /api/me", {
+      status: 500,
+      headers: { "set-cookie": `${fake.cookieName}=bad_500_sid; Path=/` },
+      body: { error: "boom" },
+    });
+    await expect(client.me()).rejects.toThrow(CliError);
+    expect(renewed).toEqual([]);
+    expect(client.session?.mode === "cookie" ? client.session.cookieValue : "").toBe(prevCookie);
+
+    fake.state.scripted.set("GET /api/stream", {
+      status: 500,
+      headers: { "set-cookie": `${fake.cookieName}=bad_sse_500; Path=/` },
+      body: { error: "sse_boom" },
+    });
+    await expect(async () => {
+      for await (const _ev of client.streamEvents()) {
+        // unreachable
+      }
+    }).rejects.toThrow(CliError);
+    expect(renewed).toEqual([]);
+    expect(client.session?.mode === "cookie" ? client.session.cookieValue : "").toBe(prevCookie);
+
+    // Proxy cookies during mid-session 200 must never overwrite session cookie
+    fake.state.scripted.set("GET /api/me", {
+      status: 200,
+      headers: { "set-cookie": "__cf_bm=cf_proxy_cookie; Path=/" },
+      body: fake.state.me,
+    });
+    await client.me();
+    expect(renewed).toEqual([]);
+    expect(client.session?.mode === "cookie" ? client.session.cookieValue : "").toBe(prevCookie);
   });
 
   it("handles ETag / 304 Not Modified, base paths, and full fake-server API routes", async () => {
     const client = new ApiClient(fake.url, session);
     const first = await client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: "team" } });
     expect(first.status).toBe(200);
+    expect(Object.getPrototypeOf(first.headers)).toBeNull();
     expect(first.etag).not.toBeNull();
     expect(first.body.tasks.length).toBeGreaterThanOrEqual(2);
 
@@ -276,7 +363,50 @@ describe("ApiClient against fake server", () => {
     expect(waited.allLive).toBe(true);
     expect(waited.timedOut).toBe(false);
     expect(waited.statuses).toEqual({ team: "live" });
+    expect(Object.getPrototypeOf(waited.statuses)).toBeNull();
     expect(sleeps.length).toBe(2);
+
+    // Vacuous truth guard: empty list or missing requested community is NOT allLive
+    fake.state.scripted.set("GET /api/communities", { status: 200, body: [] });
+    const emptyWait = await client.waitUntilLive(undefined, 0);
+    expect(emptyWait.allLive).toBe(false);
+    fake.state.scripted.delete("GET /api/communities");
+
+    fake.state.communityStatusQueue = [{ team: "live", ops: "live" }];
+    const partialWait = await client.waitUntilLive(["team", "missing"], 0);
+    expect(partialWait.allLive).toBe(false);
+
+    // Non-finite timeoutMs falls back to DEFAULT_WAIT_LIVE_TIMEOUT_MS instead of NaN
+    fake.state.communityStatusQueue = [
+      { team: "connecting", ops: "live" },
+      { team: "live", ops: "live" },
+    ];
+    const nanTimeout = await client.waitUntilLive(["team"], Number.NaN);
+    expect(nanTimeout.allLive).toBe(true);
+    expect(nanTimeout.timedOut).toBe(false);
+
+    // Poll request itself is bounded by remaining deadline so a stalled poll doesn't overshoot timeoutMs
+    let pollCalls = 0;
+    const slowPollClient = new ApiClient(fake.url, session, {
+      sleepFn: async () => undefined,
+      fetchFn: async (_input, init) => {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return new Response(JSON.stringify([{ id: "team", relay: "wss://example.com", status: "connecting", lagSeconds: 0, channels: [] }]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+        });
+      },
+    });
+    const slowStart = performance.now();
+    const slowRes = await slowPollClient.waitUntilLive(["team"], 45);
+    expect(performance.now() - slowStart).toBeLessThan(400);
+    expect(slowRes.timedOut).toBe(true);
+    expect(slowRes.allLive).toBe(false);
 
     // Degraded returns immediately without failing
     fake.state.communityStatusQueue = [{ team: "degraded", ops: "live" }];
@@ -410,6 +540,45 @@ describe("ApiClient against fake server", () => {
     });
     await expect(client.me()).rejects.toMatchObject({ retryAfter: 12 });
 
+    // Uniform HTTP error contract: always attaches status, includes retry_after on any retryable status (e.g. 503),
+    // and normalizes bareHumanError to http_<status> + server_error
+    fake.state.scripted.set("GET /api/me", {
+      status: 503,
+      headers: { "retry-after": "15" },
+      body: { error: "maintenance", message: "Upgrading" },
+    });
+    try {
+      await client.me();
+      expect.unreachable("should fail 503");
+    } catch (err) {
+      expect(errorToJson(err as CliError)).toMatchObject({
+        ok: false,
+        error: "maintenance",
+        status: 503,
+        retryable: true,
+        retry_after: 15,
+      });
+    }
+
+    fake.state.scripted.set("GET /api/me", {
+      status: 404,
+      body: { error: "No task here." },
+    });
+    try {
+      await client.me();
+      expect.unreachable("should fail 404");
+    } catch (err) {
+      const cliErr = err as CliError;
+      expect(cliErr.message).toBe("HTTP 404: No task here.");
+      expect(errorToJson(cliErr)).toMatchObject({
+        ok: false,
+        error: "http_404",
+        server_error: "No task here.",
+        status: 404,
+        retryable: false,
+      });
+    }
+
     // Non-array from /api/communities
     fake.state.scripted.set("GET /api/communities", { status: 200, body: { wrong: true } });
     await expect(client.communities()).rejects.toThrow(/Expected an array/);
@@ -440,6 +609,18 @@ describe("ApiClient against fake server", () => {
 
     const redirCause = new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
     await expect(makeErrClient(redirCause).me()).rejects.toMatchObject({ payload: { error: "redirect_refused" } });
+
+    // Invalid header TypeError never echoes raw credentials
+    const headerErr = new TypeError('Headers.append: "Bearer SUPER_SECRET_999\\r\\n" is an invalid header value.');
+    try {
+      await makeErrClient(headerErr).me();
+      expect.unreachable("should fail with generic header error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(false);
+      expect((err as CliError).message).toContain("Invalid HTTP header value");
+      expect((err as CliError).message).not.toContain("SUPER_SECRET_999");
+    }
 
     const abortCtl = new AbortController();
     abortCtl.abort();
@@ -487,5 +668,198 @@ describe("ApiClient against fake server", () => {
     });
     const abortedRes = await abortWaitClient.waitUntilLive(["team"], 5_000, waitAc.signal);
     expect(abortedRes.statuses).toEqual({ team: "connecting" });
+  });
+
+  it("hardens SSE streaming with handshake timeout, Content-Type validation, onOpen hook, line endings, and bounds", async () => {
+    expect(MAX_SSE_LINE_BYTES).toBe(256 * 1024);
+    expect(MAX_SSE_EVENT_BYTES).toBe(1024 * 1024);
+
+    // 1. Handshake timeout cancels a hung fetchFn and throws retryable CliError
+    const hungFetch: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+      });
+    const hungClient = new ApiClient("https://board.example.com", session, { timeoutMs: 40, fetchFn: hungFetch });
+    try {
+      for await (const _ev of hungClient.streamEvents()) {
+        // unreachable
+      }
+      expect.unreachable("should time out handshake");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(true);
+      expect((err as CliError).message).toContain("timed out");
+    }
+
+    // 2. Handshake timer is cleared once open so long-lived SSE streams survive past timeoutMs
+    let streamSignalAborted = false;
+    const longLivedFetch: typeof fetch = async (_input, init) => {
+      init?.signal?.addEventListener("abort", () => {
+        streamSignalAborted = true;
+      });
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            setTimeout(() => {
+              controller.enqueue(
+                new TextEncoder().encode('event: status\ndata: {"community":"team","state":"live","degradedSince":null}\n\n'),
+              );
+              controller.close();
+            }, 80);
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } },
+      );
+    };
+    const openOrder: string[] = [];
+    const longLivedClient = new ApiClient("https://board.example.com", session, { timeoutMs: 35, fetchFn: longLivedFetch });
+    const longEvents: StreamEvent[] = [];
+    for await (const ev of longLivedClient.streamEvents({
+      onOpen: async () => {
+        await Promise.resolve();
+        openOrder.push("open");
+      },
+    })) {
+      openOrder.push(`event:${ev.event}`);
+      longEvents.push(ev);
+    }
+    expect(streamSignalAborted).toBe(false);
+    expect(openOrder).toEqual(["open", "event:status"]);
+    expect(longEvents).toHaveLength(1);
+
+    // 3. Non-SSE 200 text/html cancels body, skips cookie renewal and onOpen, and throws retryable CliError via describeNonJson
+    let htmlCanceled = false;
+    let htmlOnOpenCalled = false;
+    const htmlRenewed: Array<{ name: string; value: string }> = [];
+    const htmlFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("<html><title>Proxy Maintenance</title></html>"));
+          },
+          cancel() {
+            htmlCanceled = true;
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "set-cookie": `${fake.cookieName}=bad_proxy_sid; Path=/`,
+          },
+        },
+      );
+    const htmlClient = new ApiClient("https://board.example.com", session, {
+      timeoutMs: 100,
+      fetchFn: htmlFetch,
+      onCookieRenewed: (c) => htmlRenewed.push(c),
+    });
+    try {
+      for await (const _ev of htmlClient.streamEvents({
+        onOpen: () => {
+          htmlOnOpenCalled = true;
+        },
+      })) {
+        // unreachable
+      }
+      expect.unreachable("should reject non-SSE 200 text/html");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(true);
+      expect((err as CliError).message).toContain('an HTML page: "Proxy Maintenance"');
+    }
+    expect(htmlCanceled).toBe(true);
+    expect(htmlOnOpenCalled).toBe(false);
+    expect(htmlRenewed).toEqual([]);
+
+    // 4. Parses \r, \n, \r\n, split \r + \n across chunks, and skips buffering unknown events (>1 MiB unknown data allowed)
+    const mixedLineFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            // Standalone \r endings
+            controller.enqueue(enc.encode('event: task\rdata: {"community":"team","root":"r1","version":1}\r\r'));
+            // Split \r\n across chunk boundary
+            controller.enqueue(enc.encode("event: task\r"));
+            controller.enqueue(enc.encode('\ndata: {"community":"team","root":"r2","version":2}\r'));
+            controller.enqueue(enc.encode("\n\r\n"));
+            // Huge unknown event (> 1 MiB across valid lines) must be skipped without throwing
+            controller.enqueue(enc.encode("event: custom_noise\n"));
+            const noiseLine = `data: ${"z".repeat(64 * 1024)}\n`;
+            for (let i = 0; i < 20; i += 1) {
+              controller.enqueue(enc.encode(noiseLine));
+            }
+            controller.enqueue(enc.encode("\n"));
+            // Valid event after noise still works
+            controller.enqueue(enc.encode('event: status\ndata: {"community":"team","state":"live","degradedSince":null}\n\n'));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    const mixedClient = new ApiClient("https://board.example.com", session, { fetchFn: mixedLineFetch });
+    const mixedEvents: StreamEvent[] = [];
+    for await (const ev of mixedClient.streamEvents()) {
+      mixedEvents.push(ev);
+    }
+    expect(mixedEvents).toEqual([
+      { event: "task", data: { community: "team", root: "r1", version: 1 } },
+      { event: "task", data: { community: "team", root: "r2", version: 2 } },
+      { event: "status", data: { community: "team", state: "live", degradedSince: null } },
+    ]);
+
+    // 5. Line exceeding MAX_SSE_LINE_BYTES throws retryable CliError (even without trailing newline)
+    const longLineFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(enc.encode(`: ${"a".repeat(MAX_SSE_LINE_BYTES)}`));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    const longLineClient = new ApiClient("https://board.example.com", session, { fetchFn: longLineFetch });
+    try {
+      for await (const _ev of longLineClient.streamEvents()) {
+        // unreachable
+      }
+      expect.unreachable("should fail on oversized SSE line");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(true);
+      expect((err as CliError).message).toContain(String(MAX_SSE_LINE_BYTES));
+    }
+
+    // 6. Known event data exceeding MAX_SSE_EVENT_BYTES throws retryable CliError
+    const hugeEventFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(enc.encode("event: task\n"));
+            const chunkLine = `data: ${"b".repeat(128 * 1024)}\n`;
+            for (let i = 0; i < 9; i += 1) {
+              controller.enqueue(enc.encode(chunkLine));
+            }
+            controller.enqueue(enc.encode("\n"));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    const hugeEventClient = new ApiClient("https://board.example.com", session, { fetchFn: hugeEventFetch });
+    try {
+      for await (const _ev of hugeEventClient.streamEvents()) {
+        // unreachable
+      }
+      expect.unreachable("should fail on oversized SSE event");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(true);
+      expect((err as CliError).message).toContain(String(MAX_SSE_EVENT_BYTES));
+    }
   });
 });

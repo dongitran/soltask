@@ -37,20 +37,25 @@ const foreignHost = (): string => ["intranet", "test-host", "net"].join(".");
 const foreignMail = (): string => ["mail", "test-corp", "net"].join(".");
 const rules = (text: string): string[] => scanText(text, "f.txt").map((item) => String(item.rule));
 
-function tarEntry(name: string, body: string | Buffer, type = "0"): Buffer {
+function tarEntry(name: string, body: string | Buffer, type = "0", linkname = ""): Buffer {
   const header = Buffer.alloc(512);
   const content = Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8");
   header.write(name, 0, Math.min(100, name.length), "utf8");
   header.write("0000644\0", 100, "utf8");
   header.write(`${content.length.toString(8).padStart(11, "0")}\0`, 124, "utf8");
   header.write(type, 156, 1, "utf8");
+  if (linkname !== "") {
+    header.write(linkname, 157, Math.min(100, linkname.length), "utf8");
+  }
   const padded = Buffer.alloc(Math.ceil(content.length / 512) * 512);
   content.copy(padded);
   return Buffer.concat([header, padded]);
 }
 
-function makeTarGz(entries: Array<[string, string | Buffer, string?]>): Buffer {
-  return gzipSync(Buffer.concat([...entries.map(([name, body, type]) => tarEntry(name, body, type)), Buffer.alloc(1024)]));
+function makeTarGz(entries: Array<[string, string | Buffer, string?, string?]>): Buffer {
+  return gzipSync(
+    Buffer.concat([...entries.map(([name, body, type, linkname]) => tarEntry(name, body, type, linkname)), Buffer.alloc(1024)]),
+  );
 }
 
 const tempDirs: string[] = [];
@@ -107,6 +112,14 @@ describe("scanText", () => {
     expect(rules(["~", ".config", "soltask", "config.json"].join("/"))).toEqual([]);
     expect(rules(["~", ".config", "soltask-neutrality", "denylist.txt"].join("/"))).toEqual([]);
     expect(rules(["~", ".config"].join("/"))).toEqual([]);
+    expect(rules(`cat ${["", "run", "secrets", "db_pass"].join("/")}`)).toEqual(["home-path"]);
+
+    // Linear-time ReDoS guards for RUN_SECRETS_RE and hostOf trailing punctuation
+    const start = performance.now();
+    expect(rules(["", "run", ""].join("/").repeat(50_000))).toEqual([]);
+    expect(rules(`${url("example.com", "")}${".".repeat(50_000)}`)).toEqual([]);
+    expect(rules(`${url(foreignHost(), "")})))`)).toEqual(["url-host"]);
+    expect(performance.now() - start).toBeLessThan(300);
   });
 
   it("flags private key blocks, generic tokens, and Nostr nsec secret keys", () => {
@@ -179,16 +192,32 @@ describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
     expect(scanGitLog([human]).map((f: { rule: string }) => f.rule)).toEqual(["url-host"]);
   });
 
-  it("reads tarballs in memory and flags symlinks or unsafe paths", () => {
+  it("reads tarballs in memory, extracts USTAR linkname targets, rejects malformed sizes, and flags symlinks or unsafe paths", () => {
+    const secretTarget = homePath("someone", "secret.key");
     const gz = makeTarGz([
       ["package/README.md", "# soltask\n"],
-      ["package/link", "/etc/passwd", "2"],
+      ["package/link", "", "2", secretTarget],
+      ["package/hardlink", "", "1", "package/README.md"],
       ["outside.txt", "escape"],
     ]);
-    expect(readTarball(gz)).toHaveLength(3);
+    const rawEntries = readTarball(gz);
+    expect(rawEntries).toHaveLength(4);
+    expect(rawEntries[1]).toMatchObject({ name: "package/link", type: "2", linkname: secretTarget });
     const files = tarballFiles(gz);
-    expect(files.some((f) => f.symlink)).toBe(true);
+    const symEntry = files.find((f) => f.path === "link");
+    expect(symEntry?.symlink).toBe(true);
+    expect(symEntry?.read().toString("utf8")).toBe(secretTarget);
+    expect(scanText(symEntry?.read().toString("utf8") ?? "", "tarball:link").map((i) => i.rule)).toEqual(["home-path"]);
     expect(files.some((f) => f.unsafe)).toBe(true);
+
+    // Malformed negative or non-octal tar size fails closed without infinite loop
+    for (const badSize of ["-0000001000\0", "notoctal   \0"]) {
+      const badHeader = Buffer.alloc(1024);
+      badHeader.write("package/bad.txt", 0, "utf8");
+      badHeader.write(badSize, 124, "utf8");
+      badHeader.write("0", 156, 1, "utf8");
+      expect(() => readTarball(gzipSync(badHeader))).toThrow(/size/i);
+    }
   });
 
   it("runs main() cleanly in structural-only mode, fails closed without denylist, and checks message files", () => {

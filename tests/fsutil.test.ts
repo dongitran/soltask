@@ -84,6 +84,30 @@ describe("fsutil", () => {
 
     expect(() => readUtf8File(dir, 100)).toThrow(/regular file/);
     expect(() => readUtf8File(join(dir, "nope.txt"), 100)).toThrow(/Could not read/);
+
+    // On win32, reserved Windows device names and \\.\ / \\?\ prefixes are rejected before openSync
+    for (const devPath of [
+      "CON",
+      "prn.txt",
+      "C:\\folder\\AUX",
+      "C:\\folder\\NUL.json",
+      "COM1",
+      "COM9:",
+      "LPT1.log",
+      "LPT9",
+      "\\\\.\\COM1",
+      "\\\\?\\C:\\temp\\ok.txt",
+      "//./PhysicalDrive0",
+    ]) {
+      try {
+        readUtf8File(devPath, 100, "win32");
+        expect.unreachable(`expected ${devPath} to be rejected on win32`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CliError);
+        expect((err as CliError).exitCode).toBe(EXIT_VALIDATION);
+        expect((err as CliError).message).toContain("Windows device");
+      }
+    }
   });
 
   it("writes files atomically with mode, exclusive mode, and symlink refusal", () => {

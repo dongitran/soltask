@@ -96,6 +96,18 @@ export function findManifestProblems(manifest) {
   if (manifest.dependencies !== undefined && Object.keys(manifest.dependencies).length > 0) {
     problems.push(`the package declares runtime dependencies: ${Object.keys(manifest.dependencies).join(", ")}`);
   }
+  for (const field of ["optionalDependencies", "peerDependencies"]) {
+    const value = manifest[field];
+    if (value !== undefined && value !== null && typeof value === "object" && Object.keys(value).length > 0) {
+      problems.push(`the package declares ${field}: ${Object.keys(value).join(", ")}`);
+    }
+  }
+  for (const field of ["bundleDependencies", "bundledDependencies"]) {
+    const value = manifest[field];
+    if (Array.isArray(value) ? value.length > 0 : Boolean(value)) {
+      problems.push(`the package declares ${field}: ${Array.isArray(value) ? value.join(", ") : String(value)}`);
+    }
+  }
   for (const name of INSTALL_SCRIPTS) {
     if (manifest.scripts?.[name] !== undefined) {
       problems.push(`the package runs a ${name} script on install`);
@@ -150,6 +162,30 @@ function smokeEnv() {
   return env;
 }
 
+/**
+ * Resolves the smoke-test binary invocation, avoiding `shell: true` on Windows when `dist/index.js` is present.
+ * @param {string} projectDir
+ * @param {string[]} args
+ * @param {{ isWin?: boolean, execPath?: string, hasEntry?: boolean }} [options]
+ */
+export function resolveSmokeCommand(
+  projectDir,
+  args,
+  { isWin = isWindows, execPath = process.execPath, hasEntry = undefined } = {},
+) {
+  const entryScript = join(projectDir, "node_modules", "soltask", "dist", "index.js");
+  const entryAvailable = hasEntry ?? existsSync(entryScript);
+  if (isWin && entryAvailable) {
+    return { file: execPath, args: [entryScript, ...args], shell: false };
+  }
+  const bin = join(projectDir, "node_modules", ".bin", isWin ? "soltask.cmd" : "soltask");
+  if (isWin) {
+    const quote = (value) => (/[\s&()^|<>]/.test(value) ? `"${value}"` : value);
+    return { file: quote(bin), args: args.map(quote), shell: true };
+  }
+  return { file: bin, args, shell: false };
+}
+
 function smokeTest(tarballPath, projectDir, expectedVersion) {
   const problems = [];
   mkdirSync(projectDir);
@@ -182,9 +218,17 @@ function smokeTest(tarballPath, projectDir, expectedVersion) {
     }
   }
 
-  const bin = join(projectDir, "node_modules", ".bin", isWindows ? "soltask.cmd" : "soltask");
   const env = smokeEnv();
-  const run = (args) => execFileSync(bin, args, { cwd: projectDir, env, encoding: "utf8", timeout: SMOKE_TIMEOUT_MS, shell: isWindows });
+  const run = (args) => {
+    const cmd = resolveSmokeCommand(projectDir, args);
+    return execFileSync(cmd.file, cmd.args, {
+      cwd: projectDir,
+      env,
+      encoding: "utf8",
+      timeout: SMOKE_TIMEOUT_MS,
+      ...(cmd.shell ? { shell: true } : {}),
+    });
+  };
   try {
     const out = run(["--version"]);
     if (version !== undefined && !out.includes(version)) {
@@ -243,12 +287,14 @@ function main() {
       problems.push(`tarball integrity mismatch: npm reported ${pack.integrity}, computed ${integrity}`);
     }
 
-    const unpacked = join(scratch, "unpacked");
-    mkdirSync(unpacked);
-    execFileSync(tarCommand(), ["-xzf", tarballPath, "-C", unpacked], { stdio: "ignore" });
-    problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8"))));
-    if (!isWindows && (statSync(join(unpacked, "package", "dist", "index.js")).mode & 0o111) === 0) {
-      problems.push("dist/index.js is not executable in the tarball");
+    if (problems.length === 0) {
+      const unpacked = join(scratch, "unpacked");
+      mkdirSync(unpacked);
+      execFileSync(tarCommand(), ["-xzf", tarballPath, "-C", unpacked], { stdio: "ignore" });
+      problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8"))));
+      if (!isWindows && (statSync(join(unpacked, "package", "dist", "index.js")).mode & 0o111) === 0) {
+        problems.push("dist/index.js is not executable in the tarball");
+      }
     }
 
     if (options.mode === "full" && problems.length === 0) {

@@ -97,7 +97,7 @@ const ROOT_HOME_RE = /(?<![\w.~-])\/root\//g;
 // A per-user temporary folder on macOS names the account it belongs to.
 const TEMP_USER_RE = /(?<![\w.~-])\/(?:var|private\/var)\/folders\/[A-Za-z0-9_]{2}\/[A-Za-z0-9_]+/g;
 const TILDE_HOME_RE = /(?<![\w.~/-])~\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?/g;
-const RUN_SECRETS_RE = /(?<![\w.~-])\/run\/[\w./-]*secrets?[\w./-]*/gi;
+const RUN_SECRETS_RE = /(?<![\w.~/-])\/run\/[\w./-]*secrets?[\w./-]*/gi;
 // The only home-relative paths this repository may name: its own configuration and the standard folder it lives in.
 const OWN_CONFIG_PREFIX = "~/.config/soltask";
 const GENERIC_CONFIG_DIR = "~/.config";
@@ -131,10 +131,26 @@ export function fold(text) {
 // IPv6 zone IDs (`[fe80::1%eth0]`) and percent-encoded hostnames (`host%2etest`) do not match and are checked.
 const PLACEHOLDER_HOST_RE = /[${}*<>]|^%[a-z_][a-z0-9_]*%?$/i;
 
+function trimTrailingChars(text, chars) {
+  let end = text.length;
+  while (end > 0 && chars.includes(text[end - 1])) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function stripTrailingPort(text) {
+  let end = text.length;
+  while (end > 0 && text[end - 1] >= "0" && text[end - 1] <= "9") {
+    end -= 1;
+  }
+  return end > 0 && text[end - 1] === ":" ? text.slice(0, end - 1) : text;
+}
+
 function hostOf(rest) {
   const authority = rest.split(/[/?#]/, 1)[0] ?? "";
   const withoutUser = authority.includes("@") ? authority.slice(authority.lastIndexOf("@") + 1) : authority;
-  const trimmed = withoutUser.replace(/[.,;:!?)]+$/, "");
+  const trimmed = trimTrailingChars(withoutUser, ".,;:!?)");
   if (trimmed.startsWith("[")) {
     const close = trimmed.indexOf("]");
     if (close !== -1) {
@@ -145,7 +161,7 @@ function hostOf(rest) {
     }
     return trimmed.toLowerCase();
   }
-  return trimmed.replace(/:\d*$/, "").replace(/[.,;:!?)\]]+$/, "").toLowerCase();
+  return trimTrailingChars(stripTrailingPort(trimmed), ".,;:!?)]").toLowerCase();
 }
 
 function urlAllowed(host, rest) {
@@ -661,7 +677,7 @@ function npmPackList(root, env) {
   return pack.files.map((file) => file.path);
 }
 
-/** The entries of a gzip-compressed tar archive, read in memory: `[{ name, type, body }]`. Nothing is extracted to disk. */
+/** The entries of a gzip-compressed tar archive, read in memory: `[{ name, type, body, linkname }]`. Nothing is extracted to disk. */
 export function readTarball(bytes) {
   const buffer = gunzipSync(bytes);
   const entries = [];
@@ -669,6 +685,8 @@ export function readTarball(bytes) {
   let offset = 0;
   let longName = null;
   let paxName = null;
+  let longLinkName = null;
+  let paxLinkName = null;
   while (offset + 512 <= buffer.length) {
     const header = buffer.subarray(offset, offset + 512);
     if (header.every((byte) => byte === 0)) {
@@ -679,14 +697,25 @@ export function readTarball(bytes) {
     if (prefix !== "") {
       name = `${prefix}/${name}`;
     }
-    const size = Number.parseInt(text(header, 124, 12).trim() || "0", 8);
+    const linkname = text(header, 157, 100);
+    const sizeText = text(header, 124, 12).trim();
+    const size = sizeText === "" ? 0 : Number.parseInt(sizeText, 8);
+    if (!Number.isFinite(size) || size < 0 || (sizeText !== "" && !/^[0-7]+$/.test(sizeText))) {
+      throw new Error(`Invalid tar entry size for ${name || "(unnamed)"}`);
+    }
     const type = header[156] === 0 ? "0" : String.fromCharCode(header[156]);
     const body = buffer.subarray(offset + 512, offset + 512 + size);
     offset += 512 + Math.ceil(size / 512) * 512;
     if (type === "x") {
       for (const record of body.toString("utf8").split("\n")) {
         const match = /^\d+ path=(.*)$/.exec(record);
-        paxName = match?.[1] ?? paxName;
+        if (match !== null) {
+          paxName = match[1];
+        }
+        const linkMatch = /^\d+ linkpath=(.*)$/.exec(record);
+        if (linkMatch !== null) {
+          paxLinkName = linkMatch[1];
+        }
       }
       continue;
     }
@@ -697,9 +726,20 @@ export function readTarball(bytes) {
       longName = body.toString("utf8").replace(/\0[\s\S]*$/, "");
       continue;
     }
-    entries.push({ name: paxName ?? longName ?? name, type, body });
+    if (type === "K") {
+      longLinkName = body.toString("utf8").replace(/\0[\s\S]*$/, "");
+      continue;
+    }
+    entries.push({
+      name: paxName ?? longName ?? name,
+      type,
+      body,
+      linkname: paxLinkName ?? longLinkName ?? linkname,
+    });
     longName = null;
     paxName = null;
+    longLinkName = null;
+    paxLinkName = null;
   }
   return entries;
 }
@@ -707,14 +747,15 @@ export function readTarball(bytes) {
 /** What the published package holds, as scannable files. A link or a path outside `package/` is a finding of its own. */
 export function tarballFiles(bytes) {
   const files = [];
-  for (const { name, type, body } of readTarball(bytes)) {
+  for (const { name, type, body, linkname } of readTarball(bytes)) {
     const rel = name.replace(/^package\//, "");
     if (type === "5") {
       continue;
     }
     const shownAs = `tarball:${rel}`;
     if (type === "1" || type === "2") {
-      files.push({ path: rel, shownAs, symlink: true, read: () => Buffer.from(body) });
+      const target = linkname !== "" ? Buffer.from(linkname, "utf8") : Buffer.from(body);
+      files.push({ path: rel, shownAs, symlink: true, read: () => target });
     } else if (name.split("/").includes("..") || !name.startsWith("package/")) {
       files.push({ path: rel, shownAs, unsafe: true, read: () => body });
     } else {

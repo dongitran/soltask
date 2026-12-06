@@ -9,11 +9,13 @@ import {
   ENV_SERVER,
   ENV_TOKEN,
   ENV_UNLOCK_KEY,
+  MAX_CONFIG_BYTES,
   configPermWarning,
   hasEnvCredentials,
   hasSavedCredentials,
   inspectConfigFile,
   isNonLoopbackHttp,
+  isSafeHeaderValue,
   loadConfig,
   normalizeServerUrl,
   parseCookiePair,
@@ -26,7 +28,7 @@ import {
   serverOrigin,
   withoutSessionFields,
 } from "../src/config.js";
-import { CliError, EXIT_AUTH, EXIT_VALIDATION } from "../src/errors.js";
+import { CliError, EXIT_AUTH, EXIT_RUNTIME, EXIT_VALIDATION } from "../src/errors.js";
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -96,6 +98,35 @@ describe("URL validation and origin helpers", () => {
     expect(isNonLoopbackHttp("http://localhost:3000")).toBe(false);
     expect(isNonLoopbackHttp("http://[::1]:3000")).toBe(false);
     expect(isNonLoopbackHttp("not-a-url")).toBe(false);
+  });
+
+  it("redacts credentials and query/fragment tokens in linear time even with control chars", () => {
+    const scheme = "https:";
+    for (const bad of [
+      `${scheme}//user:topsecret@board.example.com/\n?token=querysecret#fragsecret`,
+      `${scheme}//user:sec?ret@board.example.com/\n`,
+      `${scheme}//board.example.com/path\n?token=querysecret#fragsecret`,
+      `${scheme}//user:topsecret\n@board.example.com/path`,
+      `user:topsecret@board.example.com\n/path?token=querysecret`,
+    ]) {
+      try {
+        normalizeServerUrl(bad);
+        expect.unreachable(`expected ${bad} to fail`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CliError);
+        expect((err as CliError).exitCode).toBe(EXIT_VALIDATION);
+        expect((err as CliError).message).not.toContain("topsecret");
+        expect((err as CliError).message).not.toContain("sec?ret");
+        expect((err as CliError).message).not.toContain("querysecret");
+        expect((err as CliError).message).not.toContain("fragsecret");
+      }
+    }
+
+    // Linear-time guard against pathological slash repetition (previously O(N^3) ReDoS)
+    const start = performance.now();
+    const pathological = `${"a/".repeat(25_000)}\nbad`;
+    expect(() => normalizeServerUrl(pathological)).toThrow(CliError);
+    expect(performance.now() - start).toBeLessThan(200);
   });
 });
 
@@ -187,6 +218,43 @@ describe("resolveConfigPath, loadConfig, saveConfig, and permissions", () => {
     expect(loadConfig(emptyFile)).toEqual({});
   });
 
+  it("caps loadConfig file reads at MAX_CONFIG_BYTES (1 MiB) and flags group/other-writable parent dirs on POSIX", () => {
+    expect(MAX_CONFIG_BYTES).toBe(1024 * 1024);
+    const dir = tempDir();
+    const hugeFile = join(dir, "huge.json");
+    writeFileSync(hugeFile, `{"pad":"${"x".repeat(MAX_CONFIG_BYTES + 16)}"}`);
+    try {
+      loadConfig(hugeFile);
+      expect.unreachable("expected oversized config to fail");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(EXIT_RUNTIME);
+      expect((err as CliError).message).toContain(String(MAX_CONFIG_BYTES));
+    }
+
+    if (process.platform !== "win32") {
+      const looseDir = join(dir, "loose-dir");
+      mkdirSync(looseDir, { mode: 0o777 });
+      chmodSync(looseDir, 0o775);
+      const cfgInLooseDir = join(looseDir, "config.json");
+      writeFileSync(cfgInLooseDir, "{}\n");
+      chmodSync(cfgInLooseDir, 0o600);
+
+      const check = inspectConfigFile(cfgInLooseDir, "linux");
+      expect(check.ok).toBe(false);
+      expect(check.problem).toBe("permissions");
+      expect(check.detail).toContain("chmod 700");
+
+      const warning = configPermWarning(cfgInLooseDir, "linux");
+      expect(warning).toContain("chmod 700");
+      expect(warning).not.toContain("chmod 600");
+
+      // Non-writable group/other dir (0o755) with 0o600 file stays ok
+      chmodSync(looseDir, 0o755);
+      expect(inspectConfigFile(cfgInLooseDir, "linux").ok).toBe(true);
+    }
+  });
+
   it("clears session keys cleanly without dropping server or community defaults", () => {
     const { config, removed } = withoutSessionFields({
       server: "https://board.example.com",
@@ -275,5 +343,93 @@ describe("resolveServer, resolveCommunity, and resolveSession", () => {
       source: "config",
       token: "tok_example123",
     });
+  });
+
+  it("validates HTTP header values and RFC 9110 cookie names without ever echoing secrets", () => {
+    expect(isSafeHeaderValue("valid_token-123.+/=")).toBe(true);
+    expect(isSafeHeaderValue("with internal space")).toBe(true);
+    expect(isSafeHeaderValue("")).toBe(false);
+    expect(isSafeHeaderValue("   ")).toBe(false);
+    expect(isSafeHeaderValue(" leading")).toBe(false);
+    expect(isSafeHeaderValue("trailing ")).toBe(false);
+    expect(isSafeHeaderValue("bad\r\nInject: 1")).toBe(false);
+    expect(isSafeHeaderValue("bad\n")).toBe(false);
+    expect(isSafeHeaderValue("bad\0null")).toBe(false);
+    expect(isSafeHeaderValue("bad\ttab")).toBe(false);
+    expect(isSafeHeaderValue("bad\x7fdel")).toBe(false);
+    expect(isSafeHeaderValue("bad\u00e9nonascii")).toBe(false);
+
+    expect(parseCookiePair("bad(name)=val")).toBeNull();
+    expect(parseCookiePair("bad:name=val")).toBeNull();
+    expect(parseCookiePair("sid=val\r\nEvil: 1")).toBeNull();
+    expect(parseCookiePair("sid=val\n")).toBeNull();
+    expect(parseCookiePair("sid=val\0")).toBeNull();
+    expect(parseCookiePair("sid=val\u00e9")).toBeNull();
+
+    const secret = "SUPER_SECRET_CRED_999";
+    const expectAuthNoEcho = (fn: () => unknown, expectedField: string): void => {
+      try {
+        fn();
+        expect.unreachable(`expected ${expectedField} validation to throw`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CliError);
+        expect((err as CliError).exitCode).toBe(EXIT_AUTH);
+        expect((err as CliError).message).toContain(expectedField);
+        expect((err as CliError).message).not.toContain(secret);
+      }
+    };
+
+    const url = "https://board.example.com";
+    expectAuthNoEcho(
+      () => resolveSession({}, url, { [ENV_COOKIE]: `sid=${secret}\r\nX: 1`, [ENV_UNLOCK_KEY]: "u".repeat(43) }),
+      ENV_COOKIE,
+    );
+    expectAuthNoEcho(
+      () => resolveSession({}, url, { [ENV_COOKIE]: `bad(name)=${secret}`, [ENV_UNLOCK_KEY]: "u".repeat(43) }),
+      ENV_COOKIE,
+    );
+    expectAuthNoEcho(
+      () => resolveSession({}, url, { [ENV_COOKIE]: "sid=ok", [ENV_UNLOCK_KEY]: `${secret}\n` }),
+      ENV_UNLOCK_KEY,
+    );
+    expectAuthNoEcho(
+      () => resolveSession({}, url, { [ENV_TOKEN]: `${secret}\r\nInjected: 1` }),
+      ENV_TOKEN,
+    );
+    expectAuthNoEcho(
+      () => resolveSession({}, url, { [ENV_TOKEN]: `${secret}\0` }),
+      ENV_TOKEN,
+    );
+    expectAuthNoEcho(
+      () =>
+        resolveSession(
+          { server: url, cookie_name: `bad(${secret})`, cookie_value: "ok", unlock: "u".repeat(43) },
+          url,
+          {},
+        ),
+      "cookie_name",
+    );
+    expectAuthNoEcho(
+      () =>
+        resolveSession(
+          { server: url, cookie_name: "sid", cookie_value: `${secret}\r\n`, unlock: "u".repeat(43) },
+          url,
+          {},
+        ),
+      "cookie_value",
+    );
+    expectAuthNoEcho(
+      () =>
+        resolveSession(
+          { server: url, cookie_name: "sid", cookie_value: "ok", unlock: `${secret}\u00e9` },
+          url,
+          {},
+        ),
+      "unlock",
+    );
+    expectAuthNoEcho(
+      () => resolveSession({ server: url, token: `${secret}\n` }, url, {}),
+      "token",
+    );
   });
 });

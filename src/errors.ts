@@ -52,5 +52,13 @@ export function exitCodeForStatus(status: number): number {
 export function errorToJson(err: CliError): JsonObject {
   const rawCode = err.payload["error"];
   const code = typeof rawCode === "string" && rawCode.trim() !== "" ? rawCode : "cli_error";
-  return { ...err.payload, ok: false, error: code, message: err.message, exit_code: err.exitCode };
+  return {
+    ...err.payload,
+    ok: false,
+    error: code,
+    message: err.message,
+    exit_code: err.exitCode,
+    retryable: err.retryable,
+    ...(err.retryAfter !== null ? { retry_after: err.retryAfter } : {}),
+  };
 }

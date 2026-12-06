@@ -1,6 +1,9 @@
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import { ApiClient, type ApiClientOptions } from "../client.js";
-import { buildMissingAuthHint } from "../cli.js";
+import { buildMissingAuthHint, createCookieRenewalHandler } from "../cli.js";
 import {
+  COOKIE_NAME_RE,
   ENV_NSEC,
   ENV_SERVER,
   SESSION_CONFIG_KEYS,
@@ -8,6 +11,7 @@ import {
   hasEnvCredentials,
   inspectConfigFile,
   isNonLoopbackHttp,
+  isSafeHeaderValue,
   normalizeServerUrl,
   resolveServer,
   resolveSession,
@@ -20,8 +24,8 @@ import type { CommandContext, CommandSpec, InputStream, OptionSpec } from "../co
 import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
 import { readUtf8File } from "../fsutil.js";
 import { displayText, emitJson, errOut, formatTable, out } from "../output.js";
-import type { CommunityView, MeResponse } from "../types.js";
-import { errorMessage, nonEmptyString, utcNowIso, type JsonObject } from "../util.js";
+import type { CommunityView, MeCommunity, MeProfile, MeResponse } from "../types.js";
+import { errorMessage, isObject, nonEmptyString, utcNowIso, type JsonObject } from "../util.js";
 import { PROGRAM, PROTOCOL_VERSION } from "../version.js";
 
 const MIN_NODE_MAJOR = 22;
@@ -38,7 +42,29 @@ async function readSecretFromStdin(stream: InputStream, maxBytes: number = MAX_S
     }
     chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString("utf8").trim();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)).trim();
+  } catch {
+    throw new CliError("Stdin secret is not valid UTF-8.", { exitCode: EXIT_VALIDATION });
+  }
+}
+
+function readSecretFromFile(ctx: CommandContext, rawPath: string): string {
+  const resolvedPath = resolve(ctx.io.cwd, rawPath.trim());
+  const content = readUtf8File(resolvedPath, MAX_SECRET_BYTES, ctx.io.platform).trim();
+  if (ctx.io.platform !== "win32") {
+    try {
+      const mode = statSync(resolvedPath).mode & 0o777;
+      if ((mode & 0o077) !== 0) {
+        errOut(
+          `Warning: secret key file ${displayText(resolvedPath)} has loose permissions (0${mode.toString(8)}); run chmod 600 on it.`,
+        );
+      }
+    } catch {
+      // Best-effort permission check after reading.
+    }
+  }
+  return content;
 }
 
 type NsecSource = "nsec-stdin" | "nsec-file" | "nsec-flag" | "env";
@@ -73,10 +99,23 @@ function selectNsecSource(ctx: CommandContext): { source: NsecSource; filePath?:
   );
 }
 
-function validateMeResponse(me: MeResponse): void {
-  if (typeof me.pubkey !== "string" || me.pubkey.trim() === "" || !Array.isArray(me.communities)) {
+function normalizeProfile(raw: unknown, label: string): MeProfile {
+  if (!isObject(raw)) {
+    throw new CliError(`Unexpected ${label} response: "profile" must be an object.`, { exitCode: EXIT_RUNTIME });
+  }
+  return {
+    name: nonEmptyString(raw["name"]) ?? null,
+    picture: nonEmptyString(raw["picture"]) ?? null,
+  };
+}
+
+function validateMeResponse(me: MeResponse): { pubkey: string; profile: MeProfile; communities: MeCommunity[] } {
+  const pubkey = nonEmptyString(me.pubkey);
+  if (pubkey === undefined || !Array.isArray(me.communities)) {
     throw new CliError('Unexpected /api/me response: "pubkey" or "communities" is missing.', { exitCode: EXIT_RUNTIME });
   }
+  const profile = normalizeProfile(me.profile, "/api/me");
+  return { pubkey, profile, communities: me.communities };
 }
 
 /** `login` / `auth login`: sends `nsec` once to `POST /api/session` and stores only the issued session cookie + unlock key. */
@@ -84,6 +123,10 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
   const { global: g, io } = ctx;
   const cfg = ctx.config();
   const serverUrl = resolveServer(g.server, cfg, io.env);
+  if (g.community?.trim() === "") {
+    throw new CliError("--community cannot be empty.", { exitCode: EXIT_VALIDATION });
+  }
+  const requestedCommunity = nonEmptyString(g.community);
   if (isNonLoopbackHttp(serverUrl)) {
     errOut(
       `Warning: logging in over unencrypted HTTP (${serverUrl}); secret keys and session credentials travel in cleartext. Prefer HTTPS.`,
@@ -94,7 +137,7 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
 
   if (g.dryRun) {
     if (chosen.source === "nsec-file" && chosen.filePath !== undefined) {
-      const content = readUtf8File(chosen.filePath, MAX_SECRET_BYTES).trim();
+      const content = readSecretFromFile(ctx, chosen.filePath);
       if (content === "") {
         throw new CliError(`Secret key file ${chosen.filePath} is empty.`, { exitCode: EXIT_VALIDATION });
       }
@@ -108,12 +151,13 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
       server: serverUrl,
       nsec_source: chosen.source,
       config_path: ctx.configPath,
+      ...(requestedCommunity === undefined ? {} : { community: requestedCommunity }),
     };
     if (g.json) {
       emitJson(plan);
     } else {
       out(`Dry run: would log in to ${displayText(serverUrl)} using ${chosen.source}.`);
-      out(`Dry run: would save the session in ${ctx.configPath}; nothing was sent.`);
+      out(`Dry run: would save the session in ${displayText(ctx.configPath)}; nothing was sent.`);
     }
     return EXIT_OK;
   }
@@ -124,7 +168,7 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
       nsec = await readSecretFromStdin(io.stdin);
       break;
     case "nsec-file":
-      nsec = readUtf8File(chosen.filePath ?? "", MAX_SECRET_BYTES).trim();
+      nsec = readSecretFromFile(ctx, chosen.filePath ?? "");
       break;
     case "nsec-flag":
       nsec = (chosen.flagValue ?? "").trim();
@@ -143,15 +187,48 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
   if (cookie === null || cookie.cleared || cookie.name === "" || cookie.value === "") {
     throw new CliError("Unexpected login response: session Set-Cookie header is missing.", { exitCode: EXIT_RUNTIME });
   }
-  const unlock = nonEmptyString(data.unlock);
-  const pubkey = nonEmptyString(data.pubkey);
-  if (unlock === undefined) {
+  if (!COOKIE_NAME_RE.test(cookie.name) || !isSafeHeaderValue(cookie.value)) {
+    throw new CliError("Unexpected login response: session cookie contains disallowed HTTP header characters.", {
+      exitCode: EXIT_RUNTIME,
+    });
+  }
+  if (typeof data.unlock !== "string" || data.unlock.trim() === "") {
     throw new CliError('Unexpected login response: "unlock" is missing.', { exitCode: EXIT_RUNTIME });
   }
+  if (!isSafeHeaderValue(data.unlock)) {
+    throw new CliError('Unexpected login response: "unlock" contains disallowed HTTP header characters.', {
+      exitCode: EXIT_RUNTIME,
+    });
+  }
+  const unlock = data.unlock;
+  const pubkey = nonEmptyString(data.pubkey);
   if (pubkey === undefined) {
     throw new CliError('Unexpected login response: "pubkey" is missing.', { exitCode: EXIT_RUNTIME });
   }
+  const profile = normalizeProfile(data.profile, "login");
+  if (!Array.isArray(data.communities)) {
+    throw new CliError('Unexpected login response: "communities" is missing.', { exitCode: EXIT_RUNTIME });
+  }
+  const communities = data.communities;
 
+  const rollbackSession: CookieSessionAuth = {
+    mode: "cookie",
+    source: "config",
+    cookieName: cookie.name,
+    cookieValue: cookie.value,
+    unlock,
+  };
+
+  if (requestedCommunity !== undefined && !communities.some((c) => c.id === requestedCommunity)) {
+    await new ApiClient(serverUrl, rollbackSession, io.clientOptions).signOut().catch(() => undefined);
+    const available = communities.map((c) => c.id).join(", ");
+    throw new CliError(
+      `Community '${requestedCommunity}' is not in your accessible communities${available !== "" ? ` (${available})` : ""}.`,
+      { exitCode: EXIT_VALIDATION },
+    );
+  }
+
+  const oldServer = nonEmptyString(cfg["server"]);
   const saved: JsonObject = {
     ...cfg,
     server: serverUrl,
@@ -159,45 +236,51 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
     cookie_value: cookie.value,
     unlock,
     pubkey,
-    profile: data.profile,
-    communities: data.communities,
+    profile,
+    communities,
     saved_at: utcNowIso(),
   };
+  if (requestedCommunity !== undefined) {
+    saved["community"] = requestedCommunity;
+  } else if (oldServer !== undefined && !sameServerOrigin(oldServer, serverUrl)) {
+    const staleCommunity = nonEmptyString(saved["community"]);
+    if (staleCommunity !== undefined && !communities.some((c) => c.id === staleCommunity)) {
+      delete saved["community"];
+    }
+  }
   delete saved["token"];
   delete saved["nsec"];
 
   try {
     saveConfig(ctx.configPath, saved);
   } catch (err) {
-    const rollbackSession: CookieSessionAuth = {
-      mode: "cookie",
-      source: "config",
-      cookieName: cookie.name,
-      cookieValue: cookie.value,
-      unlock,
-    };
     await new ApiClient(serverUrl, rollbackSession, io.clientOptions).signOut().catch(() => undefined);
     throw err;
   }
 
+  const persistedCommunity = nonEmptyString(saved["community"]);
   const summary: JsonObject = {
     ok: true,
     server: serverUrl,
     pubkey,
-    profile: data.profile,
-    communities: data.communities,
+    profile,
+    communities,
     config_path: ctx.configPath,
+    ...(persistedCommunity === undefined ? {} : { community: persistedCommunity }),
   };
   if (g.json) {
     emitJson(summary);
   } else {
-    const displayName = nonEmptyString(data.profile.name) ?? pubkey.slice(0, 12);
-    out(`Logged in as ${displayText(displayName)} (${pubkey.slice(0, 12)}…) on ${serverUrl}`);
-    if (data.communities.length > 0) {
-      const list = data.communities.map((c) => `${displayText(c.id)} (${c.role})`).join(", ");
+    const displayName = profile.name ?? pubkey.slice(0, 12);
+    out(`Logged in as ${displayText(displayName)} (${displayText(pubkey.slice(0, 12))}…) on ${displayText(serverUrl)}`);
+    if (communities.length > 0) {
+      const list = communities.map((c) => `${displayText(c.id)} (${displayText(c.role)})`).join(", ");
       out(`Communities: ${list}`);
     }
-    out(`Saved config: ${ctx.configPath}`);
+    if (persistedCommunity !== undefined) {
+      out(`Default community: ${displayText(persistedCommunity)}`);
+    }
+    out(`Saved config: ${displayText(ctx.configPath)}`);
     const warning = configPermWarning(ctx.configPath, io.platform);
     if (warning !== null) {
       errOut(`Note: ${warning}`);
@@ -299,24 +382,24 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
 export async function cmdWhoami(ctx: CommandContext): Promise<number> {
   const client = ctx.client();
   const me = await client.me();
-  validateMeResponse(me);
+  const validated = validateMeResponse(me);
 
   if (ctx.global.json) {
-    emitJson({ server: client.serverUrl, ...me });
+    emitJson({ server: client.serverUrl, ...me, profile: validated.profile });
     return EXIT_OK;
   }
 
-  out(`Name: ${displayText(nonEmptyString(me.profile.name) ?? "(unnamed)")}`);
-  out(`Pubkey: ${displayText(me.pubkey)}`);
+  out(`Name: ${displayText(validated.profile.name ?? "(unnamed)")}`);
+  out(`Pubkey: ${displayText(validated.pubkey)}`);
   out(`Server: ${displayText(client.serverUrl)}`);
-  if (me.communities.length === 0) {
+  if (validated.communities.length === 0) {
     out("Communities: (none)");
   } else {
     out("");
     out(
       formatTable(
         ["COMMUNITY", "ROLE", "RELAY"],
-        me.communities.map((community) => [community.id, community.role, community.relay]),
+        validated.communities.map((community) => [community.id, community.role, community.relay]),
       ),
     );
   }
@@ -402,9 +485,11 @@ export async function cmdDoctor(ctx: CommandContext): Promise<number> {
     errOut(`Warning: server URL uses unencrypted HTTP (${serverUrl}); credentials travel in cleartext. Prefer HTTPS.`);
   }
 
+  const onCookieRenewed = createCookieRenewalHandler(ctx.configPath, serverUrl, session);
   const clientOpts: ApiClientOptions = {
     ...(io.sleepFn === undefined ? {} : { sleepFn: io.sleepFn }),
     ...io.clientOptions,
+    ...(onCookieRenewed === undefined ? {} : { onCookieRenewed }),
   };
   const client = new ApiClient(serverUrl, session, clientOpts);
 
@@ -417,9 +502,9 @@ export async function cmdDoctor(ctx: CommandContext): Promise<number> {
     let authOk = false;
     try {
       const me = await client.me();
-      validateMeResponse(me);
-      const who = nonEmptyString(me.profile.name) ?? me.pubkey.slice(0, 12);
-      checks.push({ name: "auth", ok: true, detail: `${who} (${me.pubkey.slice(0, 12)}…, mode=${session.mode})` });
+      const validated = validateMeResponse(me);
+      const who = validated.profile.name ?? validated.pubkey.slice(0, 12);
+      checks.push({ name: "auth", ok: true, detail: `${who} (${validated.pubkey.slice(0, 12)}…, mode=${session.mode})` });
       authOk = true;
     } catch (err) {
       if (!(err instanceof CliError)) {
@@ -439,9 +524,9 @@ export async function cmdDoctor(ctx: CommandContext): Promise<number> {
         }
         const summary =
           communitiesResult.length === 0
-            ? "none"
+            ? "none (no communities configured)"
             : communitiesResult.map((c) => `${c.id}=${c.status} (lag ${c.lagSeconds}s)`).join(", ");
-        const allLive = communitiesResult.every((c) => c.status === "live");
+        const allLive = communitiesResult.length > 0 && communitiesResult.every((c) => c.status === "live");
         checks.push({ name: "communities", ok: allLive, detail: summary });
         if (!allLive) {
           exitCode = Math.max(exitCode, EXIT_RUNTIME);

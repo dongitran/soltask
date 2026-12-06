@@ -8,8 +8,8 @@ import {
   TEMPLATES,
   agentStatus,
   canStart,
+  cardTagsOf,
   createNameResolver,
-  resolveTaskRef,
   type AgentStatusKind,
   type NameResolver,
 } from "../domain.js";
@@ -18,15 +18,17 @@ import { displayText, emitJson, errOut, formatTable, formatTimestamp, out } from
 import type {
   ActivityItem,
   ActivityResponse,
+  AgentView,
   AgentsResponse,
   ColumnId,
   CommunityView,
   DraftsResponse,
   LinkState,
+  NostrEvent,
   PeopleResponse,
   Priority,
   ReasonType,
-  TaskDetailResponse,
+  RiskLevel,
   TaskListResponse,
   TaskSummary,
   TemplateId,
@@ -34,6 +36,7 @@ import type {
 } from "../types.js";
 import {
   formatRelativeAge,
+  nonEmptyString,
   oneLine,
   parsePositiveInt,
   splitCsvList,
@@ -41,20 +44,32 @@ import {
   truncate,
 } from "../util.js";
 import { PROGRAM } from "../version.js";
+import {
+  fetchCommunities,
+  resolveTaskDetail,
+  waitForLiveCommunities,
+  type CommunitySyncSummary,
+} from "./resolve-task.js";
 
 const ALL_COLUMNS: readonly ColumnId[] = ["backlog", "queued", "working", "needs", "shipping", "done", "canceled"];
 const COLUMN_SET: ReadonlySet<string> = new Set(ALL_COLUMNS);
 const PRIORITY_RANK: Readonly<Record<Priority, number>> = { low: 0, normal: 1, high: 2, urgent: 3 };
+const RISK_LEVELS: readonly RiskLevel[] = ["LOW", "MEDIUM", "HIGH"];
+const RISK_LEVEL_SET: ReadonlySet<string> = new Set(RISK_LEVELS);
+const TEMPLATE_SLUG_RE = /^[a-z0-9][a-z0-9-]*$/i;
+const HEX64 = /^[0-9a-f]{64}$/i;
+const ACTIVITY_TYPES = ["all", "cards", "people", "failures"] as const;
+type ActivityTypeFilter = (typeof ACTIVITY_TYPES)[number];
+const FAILURE_TAG_RE = /^(?:error|failed|failure|blocked|rejected|canceled|cancelled|review-blocked|card-rejected|plan-blocked)$/i;
+const FAILURE_CONTENT_RE = /(?:^reject:\s*|^rejected:\s*|🗑️\s*canceled|\b(?:error|failed|failure|blocked|rejected|canceled|cancelled)\b)/i;
 const AGENT_STATUS_KINDS: readonly AgentStatusKind[] = ["down", "working", "idle", "away", "key"];
 const AGENT_STATUS_SET: ReadonlySet<string> = new Set(AGENT_STATUS_KINDS);
 const MAX_ACTIVITY_LIMIT = 200;
 const DEFAULT_ACTIVITY_LIMIT = 30;
 const EVENT_BODY_PREVIEW_MAX = 500;
 
-export interface CommunitySyncSummary {
-  id: string;
-  status: LinkState;
-  lagSeconds: number;
+function priorityRank(priority: string): number {
+  return Object.hasOwn(PRIORITY_RANK, priority) ? PRIORITY_RANK[priority as Priority] : -1;
 }
 
 export interface ParsedColumnFilter {
@@ -90,16 +105,6 @@ export function parseColumnFilter(rawItems: readonly string[]): ParsedColumnFilt
   return { cols, serverCol: only };
 }
 
-/** Fetches community views from `/api/communities`, waiting for cold communities when `--wait-live` is set. */
-export async function fetchCommunities(ctx: CommandContext, targetIds?: readonly string[]): Promise<CommunityView[]> {
-  const client = ctx.client();
-  if (ctx.global.waitLive) {
-    const waited = await client.waitUntilLive(targetIds);
-    return waited.communities;
-  }
-  return client.communities();
-}
-
 /** Emits a stderr warning in text mode for any community whose sync status is not `live`. */
 export function warnUnhealthyCommunities(ctx: CommandContext, statuses: readonly CommunitySyncSummary[]): void {
   if (ctx.global.json) {
@@ -108,46 +113,10 @@ export function warnUnhealthyCommunities(ctx: CommandContext, statuses: readonly
   for (const item of statuses) {
     if (item.status !== "live") {
       errOut(
-        `Warning: community ${displayText(item.id)} is ${item.status} (lag ${item.lagSeconds}s); pass --wait-live to wait.`,
+        `Warning: community ${displayText(item.id)} is ${displayText(item.status)} (lag ${displayText(item.lagSeconds)}s); pass --wait-live to wait.`,
       );
     }
   }
-}
-
-/** Resolves a task reference across `--community` or all configured communities. */
-export async function resolveTaskAcrossCommunities(
-  ctx: CommandContext,
-  ref: string,
-): Promise<{
-  task: TaskSummary;
-  communities: CommunityView[];
-  syncStatus: CommunitySyncSummary | undefined;
-}> {
-  const configured = ctx.community();
-  const communities = await fetchCommunities(ctx, configured !== undefined ? [configured] : undefined);
-  const targetIds = configured !== undefined ? [configured] : communities.map((c) => c.id);
-  const client = ctx.client();
-
-  const responses = await Promise.all(
-    targetIds.map(async (id) => {
-      const res = await client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: id } });
-      return { id, body: res.body };
-    }),
-  );
-
-  const allTasks = responses.flatMap((entry) => entry.body.tasks);
-  const task = resolveTaskRef(ref, allTasks);
-  const matchedResponse = responses.find((entry) => entry.id === task.community);
-  const syncStatus: CommunitySyncSummary | undefined =
-    matchedResponse !== undefined
-      ? {
-          id: task.community,
-          status: matchedResponse.body.status.state,
-          lagSeconds: matchedResponse.body.status.lagSeconds,
-        }
-      : undefined;
-
-  return { task, communities, syncStatus };
 }
 
 function splitTrailingDigits(value: string): { prefix: string; num: number } | null {
@@ -225,43 +194,86 @@ function isTemplateAvailable(template: TemplateInfo, communities: readonly Commu
   return communities.some((community) => community.channels.some((channel) => channel.slug === template.channel));
 }
 
-function nextCommandForTask(task: TaskSummary): string | null {
-  const type = task.reason?.type;
+const FOR_ME_ONLY_REASONS: ReadonlySet<ReasonType> = new Set(["approve", "answer", "publish", "unblock"]);
+
+function nextCommandForTask(
+  task: TaskSummary,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+  multiCommunity = false,
+): string | null {
+  const reason = task.reason;
+  if (reason === undefined) {
+    return null;
+  }
+  const type = reason.type;
+  if (FOR_ME_ONLY_REASONS.has(type) && !task.forMe) {
+    return null;
+  }
+  if (type === "retry" && reason.until !== undefined && reason.until > nowSeconds) {
+    return null;
+  }
+  const prefix = multiCommunity ? `${PROGRAM} -c ${displayText(task.community)}` : PROGRAM;
   switch (type) {
     case "approve":
-      return `${PROGRAM} approve ${task.key}`;
+      return `${prefix} approve ${task.key}`;
     case "answer":
-      return `${PROGRAM} answer ${task.key} --text "<reply>"`;
+      return `${prefix} answer ${task.key} --text "<reply>"`;
     case "publish":
-      return `${PROGRAM} publish ${task.key}`;
+      return `${prefix} publish ${task.key}`;
     case "decide":
-      return `${PROGRAM} decide ${task.key} <accepted|rejected|done> --reason "<reason>"`;
+      return `${prefix} decide ${task.key} <accepted|rejected|done> --reason "<reason>"`;
     case "nudge":
-      return `${PROGRAM} nudge ${task.key}`;
+      return `${prefix} nudge ${task.key}`;
     case "retry":
-      return `${PROGRAM} retry ${task.key}`;
+      return `${prefix} retry ${task.key}`;
     case "unblock":
-      return `${PROGRAM} unblock ${task.key} --text "<what you did>"`;
-    case undefined:
-      return null;
+      return `${prefix} unblock ${task.key} --text "<what you did>"`;
   }
+}
+
+interface CommunityDirectory {
+  agents: AgentView[];
+  resolver: NameResolver;
+  agentPubkeys: ReadonlySet<string>;
+}
+
+async function fetchDirectories(
+  ctx: CommandContext,
+  communityIds: readonly string[],
+): Promise<Map<string, CommunityDirectory>> {
+  const client = ctx.client();
+  const entries = await Promise.all(
+    communityIds.map(async (id): Promise<[string, CommunityDirectory]> => {
+      const [agentsRes, peopleRes] = await Promise.all([
+        client.request<AgentsResponse>("GET", "/api/agents", { query: { community: id } }),
+        client.request<PeopleResponse>("GET", "/api/people", { query: { community: id } }),
+      ]);
+      const agents = agentsRes.body.agents;
+      const agentPubkeys = new Set(
+        agents
+          .map((agent) => agent.pubkey)
+          .filter((pubkey): pubkey is string => pubkey !== null)
+          .map((pubkey) => pubkey.toLowerCase()),
+      );
+      return [
+        id,
+        {
+          agents,
+          resolver: createNameResolver(agents, peopleRes.body.people, id),
+          agentPubkeys,
+        },
+      ];
+    }),
+  );
+  return new Map(entries);
 }
 
 async function fetchResolvers(
   ctx: CommandContext,
   communityIds: readonly string[],
 ): Promise<Map<string, NameResolver>> {
-  const client = ctx.client();
-  const entries = await Promise.all(
-    communityIds.map(async (id): Promise<[string, NameResolver]> => {
-      const [agentsRes, peopleRes] = await Promise.all([
-        client.request<AgentsResponse>("GET", "/api/agents", { query: { community: id } }),
-        client.request<PeopleResponse>("GET", "/api/people", { query: { community: id } }),
-      ]);
-      return [id, createNameResolver(agentsRes.body.agents, peopleRes.body.people, id)];
-    }),
-  );
-  return new Map(entries);
+  const dirs = await fetchDirectories(ctx, communityIds);
+  return new Map([...dirs.entries()].map(([id, dir]) => [id, dir.resolver]));
 }
 
 /** `communities [--channels]` */
@@ -322,6 +334,7 @@ interface OverviewCounts {
   working: number;
   needs: number;
   shipping: number;
+  open: number;
   done: number;
   canceled: number;
   for_me: number;
@@ -342,7 +355,7 @@ async function cmdOverview(ctx: CommandContext): Promise<number> {
 
   if (configured !== undefined) {
     if (ctx.global.waitLive) {
-      await client.waitUntilLive([configured]);
+      await waitForLiveCommunities(ctx, [configured]);
     }
     targetIds = [configured];
   } else {
@@ -371,6 +384,7 @@ async function cmdOverview(ctx: CommandContext): Promise<number> {
     working: 0,
     needs: 0,
     shipping: 0,
+    open: 0,
     done: 0,
     canceled: 0,
     for_me: 0,
@@ -384,31 +398,29 @@ async function cmdOverview(ctx: CommandContext): Promise<number> {
       working: 0,
       needs: 0,
       shipping: 0,
+      open: 0,
       done: 0,
       canceled: 0,
       for_me: 0,
       total: 0,
     };
     for (const task of body.tasks) {
-      counts[task.col] += 1;
+      if (COLUMN_SET.has(task.col)) {
+        counts[task.col] += 1;
+      }
       if (task.forMe) {
         counts.for_me += 1;
       }
     }
-    counts.total =
-      counts.backlog +
-      counts.queued +
-      counts.working +
-      counts.needs +
-      counts.shipping +
-      counts.done +
-      counts.canceled;
+    counts.open = counts.queued + counts.working + counts.needs + counts.shipping;
+    counts.total = counts.backlog + counts.open + counts.done + counts.canceled;
 
     totals.backlog += counts.backlog;
     totals.queued += counts.queued;
     totals.working += counts.working;
     totals.needs += counts.needs;
     totals.shipping += counts.shipping;
+    totals.open += counts.open;
     totals.done += counts.done;
     totals.canceled += counts.canceled;
     totals.for_me += counts.for_me;
@@ -444,6 +456,7 @@ async function cmdOverview(ctx: CommandContext): Promise<number> {
     row.for_me,
     row.shipping,
     row.done,
+    row.canceled,
     row.total,
   ]);
   if (rows.length > 1) {
@@ -457,13 +470,14 @@ async function cmdOverview(ctx: CommandContext): Promise<number> {
       totals.for_me,
       totals.shipping,
       totals.done,
+      totals.canceled,
       totals.total,
     ]);
   }
 
   out(
     formatTable(
-      ["COMMUNITY", "STATUS", "BACKLOG", "QUEUED", "WORKING", "NEEDS", "FOR ME", "SHIPPING", "DONE", "TOTAL"],
+      ["COMMUNITY", "STATUS", "BACKLOG", "QUEUED", "WORKING", "NEEDS", "FOR ME", "SHIPPING", "DONE", "CANCELED", "TOTAL"],
       tableRows,
     ),
   );
@@ -490,16 +504,17 @@ async function cmdTemplates(ctx: CommandContext): Promise<number> {
   let checkedCommunities: CommunityView[] | undefined;
 
   if (shouldCheck) {
+    const scopedCommunity = ctx.community();
     const allCommunities = await fetchCommunities(
       ctx,
-      explicitCommunity !== undefined ? [explicitCommunity] : undefined,
+      scopedCommunity !== undefined ? [scopedCommunity] : undefined,
     );
-    if (explicitCommunity !== undefined) {
-      const matched = allCommunities.filter((c) => c.id === explicitCommunity);
+    if (scopedCommunity !== undefined) {
+      const matched = allCommunities.filter((c) => c.id === scopedCommunity);
       if (matched.length === 0) {
-        throw new CliError(`Community not found: ${explicitCommunity}`, {
+        throw new CliError(`Community not found: ${scopedCommunity}`, {
           exitCode: EXIT_RUNTIME,
-          payload: { ok: false, error: "not_found", status: 404, message: `Community not found: ${explicitCommunity}` },
+          payload: { ok: false, error: "not_found", status: 404, message: `Community not found: ${scopedCommunity}` },
         });
       }
       checkedCommunities = matched;
@@ -610,17 +625,52 @@ async function cmdTemplates(ctx: CommandContext): Promise<number> {
   return EXIT_OK;
 }
 
+function parseTemplateFilter(rawItems: readonly string[]): ReadonlySet<string> | null {
+  if (rawItems.length === 0) {
+    return null;
+  }
+  const tokens = splitCsvList(rawItems);
+  if (tokens.length === 0) {
+    throw new CliError("--template requires at least one valid template slug.", { exitCode: EXIT_VALIDATION });
+  }
+  const result = new Set<string>();
+  for (const token of tokens) {
+    if (!TEMPLATE_SLUG_RE.test(token)) {
+      throw new CliError(`Invalid --template value '${token}'. Expected a lowercase template slug (letters, digits, hyphens).`, {
+        exitCode: EXIT_VALIDATION,
+      });
+    }
+    result.add(token.toLowerCase());
+  }
+  return result;
+}
+
+function parseRiskFilter(rawItems: readonly string[]): ReadonlySet<RiskLevel> | null {
+  if (rawItems.length === 0) {
+    return null;
+  }
+  const tokens = splitCsvList(rawItems).map((item) => item.toUpperCase());
+  if (tokens.length === 0) {
+    throw new CliError(`--risk must be one of: ${RISK_LEVELS.join(", ")}.`, { exitCode: EXIT_VALIDATION });
+  }
+  const result = new Set<RiskLevel>();
+  for (const token of tokens) {
+    if (!RISK_LEVEL_SET.has(token)) {
+      throw new CliError(`Invalid --risk value '${token}'. Valid values: ${RISK_LEVELS.join(", ")}.`, {
+        exitCode: EXIT_VALIDATION,
+      });
+    }
+    result.add(token as RiskLevel);
+  }
+  return result;
+}
+
 type SortField = "last" | "since" | "priority" | "key";
 
 /** `list [options]` */
 async function cmdList(ctx: CommandContext): Promise<number> {
   const { cols, serverCol } = parseColumnFilter(ctx.optList("col"));
-  const templateSet = parseValidatedList<TemplateId>(
-    "template",
-    ctx.optList("template"),
-    new Set(Object.keys(TEMPLATES)),
-    Object.keys(TEMPLATES).join(", "),
-  );
+  const templateSet = parseTemplateFilter(ctx.optList("template"));
   const reasonSet = parseValidatedList<ReasonType>(
     "reason",
     ctx.optList("reason"),
@@ -633,12 +683,30 @@ async function cmdList(ctx: CommandContext): Promise<number> {
     new Set(PRIORITIES),
     PRIORITIES.join(", "),
   );
-  const labels = splitCsvList(ctx.optList("label")).map((label) => label.toLowerCase());
+  const riskSet = parseRiskFilter(ctx.optList("risk"));
+  const labels = splitCsvList([...ctx.optList("label"), ...ctx.optList("labels")]).map((label) => label.toLowerCase());
   const rawChannel = ctx.opt("channel");
   if (rawChannel?.trim() === "") {
     throw new CliError("--channel cannot be empty.", { exitCode: EXIT_VALIDATION });
   }
   const channelNeedle = rawChannel?.trim();
+  const rawRequester = ctx.opt("requester");
+  let requesterMode: "me" | "pubkey" | null = null;
+  let requesterPubkey: string | undefined;
+  if (rawRequester !== undefined) {
+    const trimmed = rawRequester.trim();
+    if (trimmed === "") {
+      throw new CliError("--requester cannot be empty.", { exitCode: EXIT_VALIDATION });
+    }
+    if (trimmed.toLowerCase() === "me") {
+      requesterMode = "me";
+    } else if (HEX64.test(trimmed)) {
+      requesterMode = "pubkey";
+      requesterPubkey = trimmed.toLowerCase();
+    } else {
+      throw new CliError("--requester must be 'me' or a 64-character hex pubkey.", { exitCode: EXIT_VALIDATION });
+    }
+  }
   const rawLimit = ctx.opt("limit");
   const limit = rawLimit !== undefined ? parsePositiveInt("limit", rawLimit) : undefined;
   const sortField = (ctx.opt("sort") ?? "last") as SortField;
@@ -654,7 +722,7 @@ async function cmdList(ctx: CommandContext): Promise<number> {
   let targetIds: string[];
 
   if (configured !== undefined) {
-    if (ctx.global.waitLive || channelNeedle !== undefined) {
+    if (ctx.global.waitLive || channelNeedle !== undefined || qText !== "") {
       communitiesList = await fetchCommunities(ctx, [configured]);
     }
     targetIds = [configured];
@@ -663,25 +731,54 @@ async function cmdList(ctx: CommandContext): Promise<number> {
     targetIds = communitiesList.map((c) => c.id);
   }
 
+  if (requesterMode === "me") {
+    const cfgPubkey = client.session?.source === "config" ? nonEmptyString(ctx.config()["pubkey"]) : undefined;
+    if (cfgPubkey !== undefined && HEX64.test(cfgPubkey)) {
+      requesterPubkey = cfgPubkey.toLowerCase();
+    } else {
+      const me = await client.me();
+      requesterPubkey = me.pubkey.toLowerCase();
+    }
+  }
+
   const baseQuery: Record<string, string> = {};
   if (serverCol !== undefined) {
     baseQuery["col"] = serverCol;
-  }
-  if (qText !== "") {
-    baseQuery["q"] = qText;
   }
   if (mine) {
     baseQuery["mine"] = "1";
   }
 
-  const responses = await Promise.all(
-    targetIds.map(async (id) => {
-      const res = await client.request<TaskListResponse>("GET", "/api/tasks", {
-        query: { community: id, ...baseQuery },
-      });
-      return { id, body: res.body };
-    }),
-  );
+  const [responses, agentMaps] = await Promise.all([
+    Promise.all(
+      targetIds.map(async (id) => {
+        const res = await client.request<TaskListResponse>("GET", "/api/tasks", {
+          query: { community: id, ...baseQuery },
+        });
+        return { id, body: res.body };
+      }),
+    ),
+    qText !== ""
+      ? Promise.all(
+          targetIds.map(async (id): Promise<[string, Map<string, readonly string[]>]> => {
+            try {
+              const res = await client.request<AgentsResponse>("GET", "/api/agents", { query: { community: id } });
+              const lookup = new Map<string, readonly string[]>();
+              for (const agent of res.body.agents) {
+                const terms = [agent.id.toLowerCase(), agent.name.toLowerCase()];
+                lookup.set(agent.id.toLowerCase(), terms);
+                if (agent.pubkey !== null) {
+                  lookup.set(agent.pubkey.toLowerCase(), terms);
+                }
+              }
+              return [id, lookup];
+            } catch {
+              return [id, new Map()];
+            }
+          }),
+        ).then((entries) => new Map(entries))
+      : Promise.resolve(new Map<string, Map<string, readonly string[]>>()),
+  ]);
 
   const syncSummaries: CommunitySyncSummary[] = responses.map(({ id, body }) => ({
     id,
@@ -689,6 +786,9 @@ async function cmdList(ctx: CommandContext): Promise<number> {
     lagSeconds: body.status.lagSeconds,
   }));
   warnUnhealthyCommunities(ctx, syncSummaries);
+  if (cols !== null && cols.has("backlog") && !ctx.global.json) {
+    errOut(`Note: Backlog items are stored as drafts; run '${PROGRAM} draft list' to view them.`);
+  }
 
   const communityMap = new Map(communitiesList.map((c) => [c.id, c]));
   const channelIdLower = channelNeedle?.toLowerCase();
@@ -701,22 +801,28 @@ async function cmdList(ctx: CommandContext): Promise<number> {
       if (cols !== null && !cols.has(task.col)) {
         return false;
       }
+      const comm = communityMap.get(task.community);
+      const ch = comm?.channels.find((item) => item.id === task.channel);
       if (channelNeedle !== undefined) {
-        const comm = communityMap.get(task.community);
-        const ch = comm?.channels.find((item) => item.id === task.channel);
         const idMatch = task.channel.toLowerCase() === channelIdLower;
         const slugMatch = ch !== undefined && ch.slug.toLowerCase() === channelSlugLower;
         if (!idMatch && !slugMatch) {
           return false;
         }
       }
-      if (templateSet !== null && !templateSet.has(task.template)) {
+      if (templateSet !== null && !templateSet.has(task.template.toLowerCase())) {
         return false;
       }
       if (reasonSet !== null && (task.reason === undefined || !reasonSet.has(task.reason.type))) {
         return false;
       }
       if (prioritySet !== null && !prioritySet.has(task.priority)) {
+        return false;
+      }
+      if (riskSet !== null && (task.reason?.level === undefined || !riskSet.has(task.reason.level.toUpperCase() as RiskLevel))) {
+        return false;
+      }
+      if (requesterPubkey !== undefined && task.requester?.toLowerCase() !== requesterPubkey) {
         return false;
       }
       if (labels.length > 0) {
@@ -726,11 +832,24 @@ async function cmdList(ctx: CommandContext): Promise<number> {
         }
       }
       if (qLower !== "") {
+        const agentLookup = agentMaps.get(task.community);
+        const channelHit =
+          ch !== undefined && (ch.slug.toLowerCase().includes(qLower) || `#${ch.slug.toLowerCase()}`.includes(qLower));
+        const activeHit = task.active.some((actor) => {
+          const lower = actor.toLowerCase();
+          if (lower.includes(qLower)) {
+            return true;
+          }
+          const terms = agentLookup?.get(lower);
+          return terms?.some((term) => term.includes(qLower)) ?? false;
+        });
         const hit =
           task.title.toLowerCase().includes(qLower) ||
           task.key.toLowerCase().includes(qLower) ||
           task.labels.some((item) => item.toLowerCase().includes(qLower)) ||
-          (task.stageLabel?.toLowerCase().includes(qLower) ?? false);
+          (task.stageLabel?.toLowerCase().includes(qLower) ?? false) ||
+          channelHit ||
+          activeHit;
         if (!hit) {
           return false;
         }
@@ -748,7 +867,7 @@ async function cmdList(ctx: CommandContext): Promise<number> {
       case "since":
         return b.since - a.since || compareNaturalKey(a.key, b.key);
       case "priority":
-        return PRIORITY_RANK[b.priority] - PRIORITY_RANK[a.priority] || b.last - a.last || compareNaturalKey(a.key, b.key);
+        return priorityRank(b.priority) - priorityRank(a.priority) || b.last - a.last || compareNaturalKey(a.key, b.key);
       case "key":
         return compareNaturalKey(a.key, b.key);
     }
@@ -785,7 +904,8 @@ async function cmdList(ctx: CommandContext): Promise<number> {
     if (task.reason === undefined) {
       return "-";
     }
-    return task.forMe ? `${task.reason.type} (you)` : task.reason.type;
+    const level = task.reason.level !== undefined ? ` [${displayText(task.reason.level)}]` : "";
+    return task.forMe ? `${task.reason.type}${level} (you)` : `${task.reason.type}${level}`;
   };
 
   if (compact) {
@@ -839,7 +959,7 @@ async function cmdInbox(ctx: CommandContext): Promise<number> {
 
   if (configured !== undefined) {
     if (ctx.global.waitLive) {
-      await client.waitUntilLive([configured]);
+      await waitForLiveCommunities(ctx, [configured]);
     }
     targetIds = [configured];
   } else {
@@ -881,14 +1001,24 @@ async function cmdInbox(ctx: CommandContext): Promise<number> {
   const remaining = limit !== undefined ? Math.max(0, limit - forMeSlice.length) : undefined;
   const waitingSlice = remaining !== undefined ? waitingAll.slice(0, remaining) : waitingAll;
 
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const multiCommunity = targetIds.length > 1;
   const enrich = (task: TaskSummary) => {
     const resolver = resolvers.get(task.community);
     const byName = task.reason !== undefined ? (resolver?.name(task.reason.by) ?? task.reason.by) : null;
+    const waitingOn =
+      task.reason !== undefined ? task.reason.forWho.map((actor) => resolver?.name(actor) ?? actor) : [];
+    const blockedUntil =
+      task.reason?.type === "retry" && task.reason.until !== undefined && task.reason.until > nowSeconds
+        ? task.reason.until
+        : undefined;
     return {
       ...task,
       by_name: byName,
+      waiting_on: waitingOn,
       waiting_since: waitingAt(task),
-      next_command: nextCommandForTask(task),
+      next_command: nextCommandForTask(task, nowSeconds, multiCommunity),
+      ...(blockedUntil === undefined ? {} : { blocked_until: blockedUntil }),
     };
   };
 
@@ -911,25 +1041,57 @@ async function cmdInbox(ctx: CommandContext): Promise<number> {
     return EXIT_OK;
   }
 
-  const headers = compact
+  const formatInboxReason = (item: (typeof forMeItems)[number]): string => {
+    if (item.reason === undefined) {
+      return "-";
+    }
+    return item.reason.level !== undefined ? `${item.reason.type} [${item.reason.level}]` : item.reason.type;
+  };
+  const formatInboxNext = (item: (typeof forMeItems)[number]): string => {
+    if (item.next_command !== null) {
+      return item.next_command;
+    }
+    if (item.blocked_until !== undefined) {
+      return `wait until ${formatTimestamp(item.blocked_until)}`;
+    }
+    return "-";
+  };
+
+  const forMeHeaders = compact
     ? ["KEY", "COMMUNITY", "WAITING", "REASON", "BY", "PRIORITY", "TITLE"]
     : ["KEY", "COMMUNITY", "WAITING", "REASON", "BY", "PRIORITY", "TITLE", "NEXT"];
+  const waitingHeaders = compact
+    ? ["KEY", "COMMUNITY", "WAITING", "REASON", "WAITING ON", "BY", "PRIORITY", "TITLE"]
+    : ["KEY", "COMMUNITY", "WAITING", "REASON", "WAITING ON", "BY", "PRIORITY", "TITLE", "NEXT"];
 
-  const toRows = (items: typeof forMeItems) =>
+  const toForMeRows = (items: typeof forMeItems) =>
     items.map((item) => [
       item.key,
       item.community,
       formatRelativeAge(item.waiting_since),
-      item.reason?.type ?? "-",
+      formatInboxReason(item),
       item.by_name ?? "-",
       item.priority,
       truncate(oneLine(item.title), 50),
-      ...(compact ? [] : [item.next_command ?? "-"]),
+      ...(compact ? [] : [formatInboxNext(item)]),
+    ]);
+
+  const toWaitingRows = (items: typeof waitingItems) =>
+    items.map((item) => [
+      item.key,
+      item.community,
+      formatRelativeAge(item.waiting_since),
+      formatInboxReason(item),
+      item.waiting_on.length > 0 ? item.waiting_on.join(", ") : "-",
+      item.by_name ?? "-",
+      item.priority,
+      truncate(oneLine(item.title), 50),
+      ...(compact ? [] : [formatInboxNext(item)]),
     ]);
 
   out(`For you (${forMeItems.length})`);
   if (forMeItems.length > 0) {
-    out(formatTable(headers, toRows(forMeItems)));
+    out(formatTable(forMeHeaders, toForMeRows(forMeItems)));
   } else {
     out("  (none)");
   }
@@ -938,7 +1100,7 @@ async function cmdInbox(ctx: CommandContext): Promise<number> {
     out("");
     out(`Waiting on others (${waitingItems.length})`);
     if (waitingItems.length > 0) {
-      out(formatTable(headers, toRows(waitingItems)));
+      out(formatTable(waitingHeaders, toWaitingRows(waitingItems)));
     } else {
       out("  (none)");
     }
@@ -955,23 +1117,18 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
   const full = ctx.flag("full");
   const rawMode = ctx.flag("raw");
 
-  const { task: matched, communities, syncStatus } = await resolveTaskAcrossCommunities(ctx, ref);
+  const { client, detail, communities, syncStatus } = await resolveTaskDetail(ctx, ref, { includeCommunities: true });
   if (syncStatus !== undefined) {
     warnUnhealthyCommunities(ctx, [syncStatus]);
   }
 
-  const client = ctx.client();
-  const [detailRes, agentsRes, peopleRes] = await Promise.all([
-    client.request<TaskDetailResponse>(
-      "GET",
-      `/api/tasks/${encodeURIComponent(matched.community)}/${encodeURIComponent(matched.root)}`,
-    ),
-    client.request<AgentsResponse>("GET", "/api/agents", { query: { community: matched.community } }),
-    client.request<PeopleResponse>("GET", "/api/people", { query: { community: matched.community } }),
+  const { task, events } = detail;
+  const [agentsRes, peopleRes] = await Promise.all([
+    client.request<AgentsResponse>("GET", "/api/agents", { query: { community: task.community } }),
+    client.request<PeopleResponse>("GET", "/api/people", { query: { community: task.community } }),
   ]);
 
-  const { task, events } = detailRes.body;
-  const communityView = communities.find((c) => c.id === task.community);
+  const communityView = communities?.find((c) => c.id === task.community);
   const channel = communityView?.channels.find((ch) => ch.id === task.channel) ?? null;
   const resolver = createNameResolver(agentsRes.body.agents, peopleRes.body.people, task.community);
 
@@ -997,7 +1154,7 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
   const totalEvents = sortedEvents.length;
   const displayedEvents = tail !== undefined ? sortedEvents.slice(-tail) : sortedEvents;
 
-  const resolvedNames: Record<string, string> = {};
+  const resolvedNames: Record<string, string> = Object.create(null) as Record<string, string>;
   const recordName = (idOrPubkey: string | null | undefined): void => {
     if (idOrPubkey !== null && idOrPubkey !== undefined && idOrPubkey !== "") {
       resolvedNames[idOrPubkey] = resolver.name(idOrPubkey);
@@ -1007,6 +1164,10 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
   for (const activeActor of task.active) {
     recordName(activeActor);
   }
+  for (const approver of task.state.approvals) {
+    recordName(approver);
+  }
+  recordName(task.typing?.by);
   const openReason = task.reason ?? task.state.reason ?? undefined;
   if (openReason !== undefined) {
     recordName(openReason.by);
@@ -1019,18 +1180,30 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
     recordName(ev.pubkey);
   }
 
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const multiCommunity = ctx.community() === undefined && (communities?.length ?? 0) > 1;
+  const taskWithOpenReason: TaskSummary = openReason === undefined ? task : { ...task, reason: openReason };
+  const nextCommand = nextCommandForTask(taskWithOpenReason, nowSeconds, multiCommunity);
+  const waitingOn = openReason !== undefined ? openReason.forWho.map((actor) => resolver.name(actor)) : [];
+  const approvalsResolved = task.state.approvals.map((actor) => resolver.name(actor));
+
   if (ctx.global.json) {
     const jsonEvents = rawMode
       ? displayedEvents.map((ev) => ({
           ...ev,
           author: resolver.name(ev.pubkey),
           role: roleOf(ev.pubkey),
+          is_reaction: ev.kind === 7,
+          card_tags: cardTagsOf(ev),
         }))
       : displayedEvents.map((ev) => ({
           id: ev.id,
           pubkey: ev.pubkey,
           author: resolver.name(ev.pubkey),
           role: roleOf(ev.pubkey),
+          kind: ev.kind,
+          is_reaction: ev.kind === 7,
+          card_tags: cardTagsOf(ev),
           created_at: ev.created_at,
           content: ev.content,
         }));
@@ -1040,12 +1213,17 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
       events: jsonEvents,
       ...(tail !== undefined ? { total_events: totalEvents } : {}),
       resolved_names: resolvedNames,
+      for_me: task.forMe,
+      waiting_on: waitingOn,
+      approvals_resolved: approvalsResolved,
+      next_command: nextCommand,
       ...(syncStatus !== undefined ? { sync_status: syncStatus } : {}),
     });
     return EXIT_OK;
   }
 
   out(`Key: ${displayText(task.key)}`);
+  out(`Root: ${displayText(task.root)}`);
   out(`Title: ${displayText(task.title)}`);
   out(`Community: ${displayText(task.community)}`);
   out(
@@ -1060,6 +1238,10 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
   out(`Priority: ${displayText(task.priority)}`);
   out(`Labels: ${task.labels.length > 0 ? task.labels.map((label) => displayText(label)).join(", ") : "-"}`);
   out(`Requester: ${task.requester !== null ? displayText(resolver.name(task.requester)) : "-"}`);
+  const budget = task.budget ?? task.state.budget;
+  if (budget !== undefined) {
+    out(`Budget: ${displayText(task.agentMsgs)}/${displayText(budget)}`);
+  }
 
   const linkParts: string[] = [];
   if (task.links.mr !== undefined) {
@@ -1079,16 +1261,29 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
     `Active: ${task.active.length > 0 ? task.active.map((actor) => displayText(resolver.name(actor))).join(", ") : "-"}`,
   );
 
+  if (openReason?.need !== undefined) {
+    const namesPart = approvalsResolved.length > 0 ? ` (${approvalsResolved.map(displayText).join(", ")})` : "";
+    out(`Approvals: ${task.state.approvals.length}/${displayText(openReason.need)}${namesPart}`);
+  } else if (approvalsResolved.length > 0) {
+    out(`Approvals: ${approvalsResolved.length} (${approvalsResolved.map(displayText).join(", ")})`);
+  }
+  if (waitingOn.length > 0) {
+    out(`Waiting on: ${waitingOn.map(displayText).join(", ")}`);
+  }
+  if (task.typing !== undefined && task.typing.until >= nowSeconds) {
+    out(`Typing: ${displayText(resolver.name(task.typing.by))}`);
+  }
+
   if (openReason !== undefined) {
     const details: string[] = [`by ${displayText(resolver.name(openReason.by))}`];
     if (openReason.cardId !== undefined) {
       details.push(`cardId=${displayText(openReason.cardId)}`);
     }
     if (openReason.level !== undefined) {
-      details.push(`level=${openReason.level}`);
+      details.push(`level=${displayText(openReason.level)}`);
     }
     if (openReason.need !== undefined) {
-      details.push(`need=${openReason.need}`);
+      details.push(`need=${displayText(openReason.need)}`);
     }
     if (openReason.blocked !== undefined) {
       details.push(`blocked=${displayText(resolver.name(openReason.blocked))}`);
@@ -1096,7 +1291,10 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
     if (openReason.until !== undefined) {
       details.push(`until=${formatTimestamp(openReason.until)}`);
     }
-    out(`Reason: ${openReason.type} - ${displayText(openReason.label)} (${details.join(", ")})`);
+    out(`Reason: ${displayText(openReason.type)} - ${displayText(openReason.label)} (${details.join(", ")})`);
+  }
+  if (nextCommand !== null) {
+    out(`Next: ${displayText(nextCommand)}`);
   }
 
   out("");
@@ -1113,11 +1311,16 @@ async function cmdShow(ctx: CommandContext): Promise<number> {
   for (const ev of displayedEvents) {
     const author = displayText(resolver.name(ev.pubkey));
     const role = roleOf(ev.pubkey);
-    const sanitized = stripControls(ev.content);
-    const body = full ? sanitized : truncate(sanitized, EVENT_BODY_PREVIEW_MAX);
-    out(`[${formatTimestamp(ev.created_at)}] ${author} (${role}): ${body}`);
+    if (ev.kind === 7) {
+      out(`[${formatTimestamp(ev.created_at)}] ${author} (${role}): reacted ${displayText(ev.content)}`);
+    } else {
+      const sanitized = stripControls(ev.content);
+      const body = full ? sanitized : truncate(sanitized, EVENT_BODY_PREVIEW_MAX);
+      const cardPrefix = cardTagsOf(ev).length > 0 ? "[CARD] " : "";
+      out(`[${formatTimestamp(ev.created_at)}] ${author} (${role}): ${cardPrefix}${body}`);
+    }
     if (rawMode) {
-      out(`  id=${ev.id} kind=${ev.kind} tags=${JSON.stringify(ev.tags)}`);
+      out(`  id=${displayText(ev.id)} kind=${displayText(ev.kind)} tags=${oneLine(JSON.stringify(ev.tags))}`);
     }
   }
   return EXIT_OK;
@@ -1223,13 +1426,39 @@ async function cmdAgents(ctx: CommandContext): Promise<number> {
   return EXIT_OK;
 }
 
-/** `activity [--limit N]` */
+function isFailureEvent(ev: Pick<NostrEvent, "content" | "tags">): boolean {
+  if (FAILURE_CONTENT_RE.test(ev.content)) {
+    return true;
+  }
+  return ev.tags.some((tag) => tag.some((part) => FAILURE_TAG_RE.test(part)));
+}
+
+function classifyActivityEvent(
+  ev: NostrEvent,
+  agentPubkeys: ReadonlySet<string>,
+): { signal: "card" | "failure" | "reaction" | "person" | "agent"; isCard: boolean; isFailure: boolean; isPerson: boolean; cardTags: string[] } {
+  const cardTags = cardTagsOf(ev);
+  const isCard = cardTags.length > 0;
+  const isFailure = isFailureEvent(ev);
+  const isReaction = ev.kind === 7;
+  const isPerson = !agentPubkeys.has(ev.pubkey.toLowerCase());
+  const signal = isCard ? "card" : isFailure ? "failure" : isReaction ? "reaction" : isPerson ? "person" : "agent";
+  return { signal, isCard, isFailure, isPerson, cardTags };
+}
+
+/** `activity [--limit N] [--type TYPE] [--task REF]` */
 async function cmdActivity(ctx: CommandContext): Promise<number> {
   const rawLimit = ctx.opt("limit");
   const limit = rawLimit !== undefined ? parsePositiveInt("limit", rawLimit) : DEFAULT_ACTIVITY_LIMIT;
   if (limit > MAX_ACTIVITY_LIMIT) {
     throw new CliError(`--limit must be at most ${MAX_ACTIVITY_LIMIT}.`, { exitCode: EXIT_VALIDATION });
   }
+  const typeFilter = (ctx.opt("type") ?? "all") as ActivityTypeFilter;
+  const rawTaskFilter = ctx.opt("task");
+  if (rawTaskFilter?.trim() === "") {
+    throw new CliError("--task cannot be empty.", { exitCode: EXIT_VALIDATION });
+  }
+  const taskFilterLower = rawTaskFilter?.trim().toLowerCase();
 
   const configured = ctx.community();
   const allCommunities = await fetchCommunities(ctx, configured !== undefined ? [configured] : undefined);
@@ -1237,10 +1466,11 @@ async function cmdActivity(ctx: CommandContext): Promise<number> {
   const syncSummaries = syncSummariesFor(targetIds, allCommunities);
 
   const client = ctx.client();
+  const fetchLimit = typeFilter !== "all" || taskFilterLower !== undefined ? MAX_ACTIVITY_LIMIT : limit;
   const responses = await Promise.all(
     targetIds.map(async (id) => {
       const res = await client.request<ActivityResponse>("GET", "/api/activity", {
-        query: { community: id, limit },
+        query: { community: id, limit: fetchLimit },
       });
       return { id, items: res.body.items };
     }),
@@ -1248,22 +1478,48 @@ async function cmdActivity(ctx: CommandContext): Promise<number> {
 
   warnUnhealthyCommunities(ctx, syncSummaries);
 
-  const merged: Array<{ community: string; item: ActivityItem }> = responses
+  const mergedAll: Array<{ community: string; item: ActivityItem }> = responses
     .flatMap(({ id, items }) => items.map((item) => ({ community: id, item })))
-    .sort((a, b) => b.item.event.created_at - a.item.event.created_at)
-    .slice(0, limit);
+    .sort((a, b) => b.item.event.created_at - a.item.event.created_at || a.item.event.id.localeCompare(b.item.event.id));
 
-  const communitiesWithActivity = [...new Set(merged.map((entry) => entry.community))];
-  const resolvers = await fetchResolvers(ctx, communitiesWithActivity);
+  const communitiesWithActivity = [...new Set(mergedAll.map((entry) => entry.community))];
+  const directories = await fetchDirectories(ctx, communitiesWithActivity);
 
-  const enriched = merged.map(({ community, item }) => {
-    const resolver = resolvers.get(community);
-    return {
-      ...item,
-      community,
-      author_name: resolver?.name(item.event.pubkey) ?? item.event.pubkey,
-    };
-  });
+  const enriched = mergedAll
+    .map(({ community, item }) => {
+      const dir = directories.get(community);
+      const classified = classifyActivityEvent(item.event, dir?.agentPubkeys ?? new Set());
+      return {
+        ...item,
+        community,
+        author_name: dir?.resolver.name(item.event.pubkey) ?? item.event.pubkey,
+        signal: classified.signal,
+        is_reaction: item.event.kind === 7,
+        card_tags: classified.cardTags,
+        _classified: classified,
+      };
+    })
+    .filter((entry) => {
+      if (taskFilterLower !== undefined) {
+        const keyMatch = entry.task.key.toLowerCase() === taskFilterLower;
+        const rootMatch = entry.task.root.toLowerCase().startsWith(taskFilterLower);
+        if (!keyMatch && !rootMatch) {
+          return false;
+        }
+      }
+      switch (typeFilter) {
+        case "all":
+          return true;
+        case "cards":
+          return entry._classified.isCard;
+        case "people":
+          return entry._classified.isPerson;
+        case "failures":
+          return entry._classified.isFailure;
+      }
+    })
+    .slice(0, limit)
+    .map(({ _classified: _ignored, ...rest }) => rest);
 
   if (ctx.global.json) {
     emitJson({ items: enriched, communities: syncSummaries });
@@ -1277,8 +1533,8 @@ async function cmdActivity(ctx: CommandContext): Promise<number> {
 
   const multi = targetIds.length > 1;
   const headers = multi
-    ? ["TIME", "COMMUNITY", "TASK", "AUTHOR", "KIND", "SUMMARY"]
-    : ["TIME", "TASK", "AUTHOR", "KIND", "SUMMARY"];
+    ? ["TIME", "COMMUNITY", "TASK", "AUTHOR", "TYPE", "SUMMARY"]
+    : ["TIME", "TASK", "AUTHOR", "TYPE", "SUMMARY"];
 
   out(
     formatTable(
@@ -1288,7 +1544,7 @@ async function cmdActivity(ctx: CommandContext): Promise<number> {
         ...(multi ? [entry.community] : []),
         entry.task.key,
         entry.author_name,
-        entry.event.kind,
+        entry.signal,
         truncate(oneLine(entry.event.content), 80),
       ]),
     ),
@@ -1337,7 +1593,7 @@ export const readCommands: readonly CommandSpec[] = [
         description: "Filter by column (backlog, queued, working, needs, shipping, done, canceled, open)",
       },
       channel: { type: "string", placeholder: "SELECTOR", description: "Filter by channel ID or #slug" },
-      template: { type: "string", multiple: true, placeholder: "ID", description: "Filter by template ID" },
+      template: { type: "string", multiple: true, placeholder: "ID", description: "Filter by template slug" },
       reason: { type: "string", multiple: true, placeholder: "TYPE", description: "Filter by open reason type" },
       priority: {
         type: "string",
@@ -1345,13 +1601,34 @@ export const readCommands: readonly CommandSpec[] = [
         placeholder: "LEVEL",
         description: "Filter by priority (low, normal, high, urgent)",
       },
+      risk: {
+        type: "string",
+        multiple: true,
+        placeholder: "LEVEL",
+        description: "Filter by approval risk level (LOW, MEDIUM, HIGH)",
+      },
+      requester: {
+        type: "string",
+        placeholder: "ME|PUBKEY",
+        description: "Filter by requester ('me' or 64-hex pubkey)",
+      },
       label: {
         type: "string",
         multiple: true,
         placeholder: "LABEL",
         description: "Filter by label (case-insensitive; tasks must carry all specified labels)",
       },
-      q: { type: "string", placeholder: "TEXT", description: "Search title, key, labels, and stage label" },
+      labels: {
+        type: "string",
+        multiple: true,
+        placeholder: "CSV",
+        description: "Alias for --label (comma-separated or repeatable)",
+      },
+      q: {
+        type: "string",
+        placeholder: "TEXT",
+        description: "Search title, key, labels, stage label, channel #slug, and active agents",
+      },
       mine: { type: "boolean", description: "Only show tasks requested by or waiting on you" },
       "for-me": { type: "boolean", description: "Only show tasks currently waiting on you" },
       compact: { type: "boolean", description: "Show compact columns or compact JSON fields" },
@@ -1412,9 +1689,21 @@ export const readCommands: readonly CommandSpec[] = [
   {
     name: "activity",
     summary: "Show recent thread activity across one or all communities",
-    usage: "activity [--limit N]",
+    usage: "activity [--limit N] [--type TYPE] [--task REF]",
     options: {
       limit: { type: "string", placeholder: "N", default: "30", description: "Maximum activity items to return (1-200)" },
+      type: {
+        type: "string",
+        placeholder: "TYPE",
+        choices: ACTIVITY_TYPES,
+        default: "all",
+        description: "Filter activity by event category",
+      },
+      task: {
+        type: "string",
+        placeholder: "REF",
+        description: "Filter activity by task key or root prefix",
+      },
     },
     positionals: { min: 0, max: 0 },
     handler: cmdActivity,

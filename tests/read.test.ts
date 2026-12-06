@@ -183,6 +183,7 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         working: 1,
         needs: 1,
         shipping: 1,
+        open: 4,
         done: 1,
         canceled: 1,
         for_me: 1,
@@ -193,6 +194,7 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         status: "live",
         backlog: 0,
         needs: 1,
+        open: 1,
         for_me: 1,
         total: 1,
       });
@@ -202,6 +204,7 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         working: 1,
         needs: 2,
         shipping: 1,
+        open: 5,
         done: 1,
         canceled: 1,
         for_me: 2,
@@ -212,6 +215,7 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(multiText.code).toBe(EXIT_OK);
       expect(multiText.stdout).toContain("COMMUNITY");
       expect(multiText.stdout).toContain("FOR ME");
+      expect(multiText.stdout).toContain("CANCELED");
       expect(multiText.stdout).toContain("TOTAL");
 
       const singleJson = await run(["overview", "--community", "ops", "--json"], sandbox);
@@ -329,6 +333,19 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
 
       const badComm = await run(["templates", "--community", "ghost"], sandbox);
       expect(badComm.code).toBe(EXIT_RUNTIME);
+
+      // UX P2-1: templates --check honors SOLTASK_COMMUNITY / saved default community, while plain templates stays offline
+      fake.requests.length = 0;
+      const offlineWithEnv = await run(["templates", "--json"], sandbox, { env: { SOLTASK_COMMUNITY: "team" } });
+      expect(offlineWithEnv.code).toBe(EXIT_OK);
+      expect(fake.requests).toHaveLength(0);
+
+      const envChecked = await run(["templates", "--check", "--json"], sandbox, { env: { SOLTASK_COMMUNITY: "team" } });
+      expect(envChecked.code).toBe(EXIT_OK);
+      const envDoc = JSON.parse(envChecked.stdout) as { templates: Array<{ id: string; available: boolean }> };
+      const envById = new Map(envDoc.templates.map((t) => [t.id, t.available]));
+      expect(envById.get("brainstorm")).toBe(true);
+      expect(envById.get("plan")).toBe(false);
     });
   });
 
@@ -438,11 +455,11 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(byMine.code).toBe(EXIT_OK);
       expect(fake.lastRequest("GET", "/api/tasks")?.query["mine"]).toBe("1");
 
-      // --q sends q param and matches title
+      // --q does NOT send server-side q param (client-side filters across title, key, labels, stageLabel, channel, active agents)
       fake.requests.length = 0;
       const byQ = await run(["list", "--community", "team", "--q", "caching", "--json"], sandbox);
       expect(byQ.code).toBe(EXIT_OK);
-      expect(fake.lastRequest("GET", "/api/tasks")?.query["q"]).toBe("caching");
+      expect(fake.lastRequest("GET", "/api/tasks")?.query["q"]).toBeUndefined();
       expect((JSON.parse(byQ.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
 
       // --sort priority, since, key (natural order TM-1, TM-2, TM-10)
@@ -476,33 +493,99 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
 
       // Validation errors
       expect((await run(["list", "--col", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
-      expect((await run(["list", "--template", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--template", "bad/slug"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--template", ""], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--reason", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--priority", "extreme"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--risk", "extreme"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--requester", "not-a-pubkey"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--limit", "0"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--sort", "bogus"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["list", "--channel", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
     });
 
-    it("applies client-side --q matching against key, labels, and stageLabel when server returns broad results", async () => {
+    it("supports unscripted --q across key/labels/stage/channel/active agent, custom server templates, --labels, --risk, --requester, risk badge, and --col backlog note", async () => {
       await signIn(fake, sandbox);
-      const existingTasks = [...fake.state.tasks.values()].map((t) => t.summary);
-      fake.state.scripted.set("GET /api/tasks", {
-        status: 200,
-        body: { status: { state: "live", degradedSince: null, lagSeconds: 0 }, version: 3, tasks: existingTasks },
+
+      // Add a server-defined template task (remediation) with HIGH risk and another requester
+      addTask(fake, {
+        key: "TM-30",
+        root: "a0".repeat(32),
+        template: "remediation",
+        title: "Mitigate alert storm",
+        requester: TEST_OTHER_PUBKEY,
+        col: "needs",
+        stage: "card",
+        stageLabel: "Approval gate",
+        forMe: true,
+        labels: ["sre", "incident"],
+        reason: {
+          type: "approve",
+          label: "Approve remediation",
+          at: Math.floor(Date.now() / 1000) - 30,
+          by: TEST_MACHINE_PUBKEY,
+          forWho: [TEST_PUBKEY],
+          level: "HIGH",
+          need: 2,
+        },
       });
 
+      // Unscripted --q matches key, stageLabel, label, #channel slug, and active agent name/id!
       const byKey = await run(["list", "--community", "team", "--q", "TM-2", "--json"], sandbox);
       expect(byKey.code).toBe(EXIT_OK);
       expect((JSON.parse(byKey.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-2"]);
 
-      fake.state.scripted.set("GET /api/tasks", {
-        status: 200,
-        body: { status: { state: "live", degradedSince: null, lagSeconds: 0 }, version: 3, tasks: existingTasks },
-      });
       const byStage = await run(["list", "--community", "team", "--q", "save card", "--json"], sandbox);
-      expect(byStage.code).toBe(EXIT_OK);
       expect((JSON.parse(byStage.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      const byChannelSlug = await run(["list", "--community", "team", "--q", "#general", "--json"], sandbox);
+      expect((JSON.parse(byChannelSlug.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-2"]);
+
+      const byActiveAgent = await run(["list", "--community", "team", "--q", "Brainstorm Lead", "--json"], sandbox);
+      expect((JSON.parse(byActiveAgent.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      // Custom server template slug (`remediation`, `incident`) accepted
+      const byCustomTpl = await run(["list", "--template", "remediation,incident", "--json"], sandbox);
+      expect(byCustomTpl.code).toBe(EXIT_OK);
+      expect((JSON.parse(byCustomTpl.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-30"]);
+
+      // --labels alias merges with --label
+      const byLabelsAlias = await run(["list", "--labels", "sre", "--label", "incident", "--json"], sandbox);
+      expect(byLabelsAlias.code).toBe(EXIT_OK);
+      expect((JSON.parse(byLabelsAlias.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-30"]);
+
+      // --risk filter (case-insensitive) and risk badge in REASON cell
+      const byRisk = await run(["list", "--risk", "high", "--json"], sandbox);
+      expect(byRisk.code).toBe(EXIT_OK);
+      expect((JSON.parse(byRisk.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-30"]);
+
+      const riskText = await run(["list", "--risk", "high"], sandbox);
+      expect(riskText.code).toBe(EXIT_OK);
+      expect(riskText.stdout).toContain("approve [HIGH] (you)");
+
+      // --requester me (both saved config and bearer token fallback to /api/me) and explicit 64-hex pubkey
+      const byReqMe = await run(["list", "--community", "team", "--requester", "me", "--json"], sandbox);
+      expect(byReqMe.code).toBe(EXIT_OK);
+      expect((JSON.parse(byReqMe.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      const byReqMeBearer = await run(["list", "--server", fake.url, "--community", "team", "--requester", "me", "--json"], sandbox, {
+        env: { SOLTASK_TOKEN: "tok_example123" },
+      });
+      expect(byReqMeBearer.code).toBe(EXIT_OK);
+      expect((JSON.parse(byReqMeBearer.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key)).toEqual(["TM-1"]);
+
+      const byReqOther = await run(["list", "--community", "team", "--requester", TEST_OTHER_PUBKEY, "--json"], sandbox);
+      expect(byReqOther.code).toBe(EXIT_OK);
+      expect((JSON.parse(byReqOther.stdout) as { tasks: TaskSummary[] }).tasks.map((t) => t.key).sort()).toEqual(["TM-2", "TM-30"]);
+
+      // --col backlog emits stderr note in text mode
+      const backlogNote = await run(["list", "--col", "backlog"], sandbox);
+      expect(backlogNote.code).toBe(EXIT_OK);
+      expect(backlogNote.stderr).toContain("soltask draft list");
+
+      const backlogJson = await run(["list", "--col", "backlog", "--json"], sandbox);
+      expect(backlogJson.code).toBe(EXIT_OK);
+      expect(backlogJson.stderr).toBe("");
     });
   });
 
@@ -546,35 +629,67 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const jsonRes = await run(["inbox", "--json"], sandbox);
       expect(jsonRes.code).toBe(EXIT_OK);
       const doc = JSON.parse(jsonRes.stdout) as {
-        for_me: Array<{ key: string; by_name: string; next_command: string }>;
-        waiting_on_others: Array<{ key: string; by_name: string; next_command: string }>;
+        for_me: Array<{ key: string; by_name: string; next_command: string | null; waiting_on: string[] }>;
+        waiting_on_others: Array<{ key: string; by_name: string; next_command: string | null; waiting_on: string[] }>;
         total: number;
       };
-      // Oldest first: TM-10 (900s), TM-11 (500s), TM-1 (120s)
+      // Oldest first: TM-10 (900s), TM-11 (500s), TM-1 (120s) — multi-community prefixes `-c team`
       expect(doc.for_me.map((t) => t.key)).toEqual(["TM-10", "TM-11", "TM-1"]);
       expect(doc.for_me[0]?.by_name).toBe("Brainstorm Lead");
-      expect(doc.for_me[0]?.next_command).toBe('soltask answer TM-10 --text "<reply>"');
-      expect(doc.for_me[1]?.next_command).toBe("soltask publish TM-11");
+      expect(doc.for_me[0]?.next_command).toBe('soltask -c team answer TM-10 --text "<reply>"');
+      expect(doc.for_me[1]?.next_command).toBe("soltask -c team publish TM-11");
       expect(doc.for_me[2]?.by_name).toBe("Machine Agent");
-      expect(doc.for_me[2]?.next_command).toBe("soltask approve TM-1");
+      expect(doc.for_me[2]?.next_command).toBe("soltask -c team approve TM-1");
+
+      // Single-community inbox omits `-c` prefix
+      const singleCommInbox = await run(["inbox", "-c", "team", "--for-me", "--json"], sandbox);
+      expect(singleCommInbox.code).toBe(EXIT_OK);
+      const singleInboxDoc = JSON.parse(singleCommInbox.stdout) as { for_me: Array<{ next_command: string | null }> };
+      expect(singleInboxDoc.for_me[0]?.next_command).toBe('soltask answer TM-10 --text "<reply>"');
+      expect(singleInboxDoc.for_me[2]?.next_command).toBe("soltask approve TM-1");
 
       // Waiting on others oldest first: TM-12 (800s), TM-13 (700s), TM-14 (600s), TM-15 (400s)
+      // unblock with forMe=false must NOT suggest an unactionable next_command (returns null!)
       expect(doc.waiting_on_others.map((t) => t.key)).toEqual(["TM-12", "TM-13", "TM-14", "TM-15"]);
       expect(doc.waiting_on_others.map((t) => t.next_command)).toEqual([
-        'soltask decide TM-12 <accepted|rejected|done> --reason "<reason>"',
-        "soltask nudge TM-13",
-        "soltask retry TM-14",
-        'soltask unblock TM-15 --text "<what you did>"',
+        'soltask -c team decide TM-12 <accepted|rejected|done> --reason "<reason>"',
+        "soltask -c team nudge TM-13",
+        "soltask -c team retry TM-14",
+        null,
       ]);
+      expect(doc.waiting_on_others[0]?.waiting_on).toEqual(["Reviewer One"]);
       expect(doc.total).toBe(7);
 
-      // Text output shows both groups and NEXT column; --compact hides NEXT
+      // Quota-locked retry & HIGH risk badge in inbox
+      const futureUntil = now + 3_600;
+      const tm14 = fake.state.tasks.get(`team:${"44".repeat(32)}`);
+      if (tm14?.summary.reason !== undefined) {
+        tm14.summary.reason.until = futureUntil;
+      }
+      const tm1Stored = fake.state.tasks.get(`team:${"11".repeat(32)}`);
+      if (tm1Stored?.summary.reason !== undefined) {
+        tm1Stored.summary.reason.level = "HIGH";
+      }
+
+      const lockedInboxJson = await run(["inbox", "--json"], sandbox);
+      const lockedDoc = JSON.parse(lockedInboxJson.stdout) as {
+        waiting_on_others: Array<{ key: string; next_command: string | null; blocked_until?: number }>;
+      };
+      const tm14Row = lockedDoc.waiting_on_others.find((t) => t.key === "TM-14");
+      expect(tm14Row?.next_command).toBeNull();
+      expect(tm14Row?.blocked_until).toBe(futureUntil);
+
+      // Text output shows both groups, WAITING ON, risk badge, wait until, and NEXT column; --compact hides NEXT
       const textRes = await run(["inbox"], sandbox);
       expect(textRes.code).toBe(EXIT_OK);
       expect(textRes.stdout).toContain("For you (3)");
       expect(textRes.stdout).toContain("Waiting on others (4)");
+      expect(textRes.stdout).toContain("WAITING ON");
+      expect(textRes.stdout).toContain("Reviewer One");
+      expect(textRes.stdout).toContain("approve [HIGH]");
+      expect(textRes.stdout).toContain("wait until");
       expect(textRes.stdout).toContain("NEXT");
-      expect(textRes.stdout).toContain("soltask approve TM-1");
+      expect(textRes.stdout).toContain("soltask -c team approve TM-1");
 
       const compactRes = await run(["inbox", "--compact"], sandbox);
       expect(compactRes.code).toBe(EXIT_OK);
@@ -614,11 +729,15 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       if (stored !== undefined) {
         stored.summary.links = { mr: "!12", pipeline: "#99", path: "docs/brainstorms/cache.md" };
         stored.state.links = stored.summary.links;
+        stored.state.approvals = [TEST_OTHER_PUBKEY];
+        stored.summary.typing = { by: TEST_AGENT_BRAINSTORM_PUBKEY, until: now + 60 };
         if (stored.summary.reason !== undefined) {
           stored.summary.reason.level = "HIGH";
+          stored.summary.reason.need = 2;
           stored.summary.reason.blocked = TEST_AGENT_LEAD_PUBKEY;
           stored.summary.reason.until = now + 3600;
         }
+        stored.events[1]!.tags.push(["save-card", "1"]);
         stored.events.push({
           id: "99".repeat(32),
           pubkey: TEST_AGENT_BRAINSTORM_PUBKEY,
@@ -628,16 +747,31 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
           content: `Long body:\n${"x".repeat(600)}\u001b[31m`,
           sig: "f".repeat(128),
         });
+        stored.events.push({
+          id: "98".repeat(32),
+          pubkey: TEST_PUBKEY,
+          created_at: now - 30,
+          kind: 7,
+          tags: [["h", "ch-brainstorm"], ["e", root1]],
+          content: "👍",
+          sig: "f".repeat(128),
+        });
       }
 
       // By key (case-insensitive)
       const textRes = await run(["show", "tm-1"], sandbox);
       expect(textRes.code).toBe(EXIT_OK);
       expect(textRes.stdout).toContain("Key: TM-1");
+      expect(textRes.stdout).toContain(`Root: ${root1}`);
       expect(textRes.stdout).toContain("Title: Explore caching strategy");
       expect(textRes.stdout).toContain("Community: team");
       expect(textRes.stdout).toContain("#brainstorm");
       expect(textRes.stdout).toContain("Requester: Example User");
+      expect(textRes.stdout).toContain("Budget: 4/120");
+      expect(textRes.stdout).toContain("Approvals: 1/2 (Reviewer One)");
+      expect(textRes.stdout).toContain("Waiting on: Example User");
+      expect(textRes.stdout).toContain("Typing: Brainstorm Lead");
+      expect(textRes.stdout).toContain("Next: soltask -c team approve TM-1");
       expect(textRes.stdout).toContain("!12");
       expect(textRes.stdout).toContain("#99");
       expect(textRes.stdout).toContain("docs/brainstorms/cache.md");
@@ -645,7 +779,8 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(textRes.stdout).toContain("HIGH");
       expect(textRes.stdout).toContain("cardId=");
       expect(textRes.stdout).toContain("Example User (person):");
-      expect(textRes.stdout).toContain("Machine Agent (agent):");
+      expect(textRes.stdout).toContain("Machine Agent (agent): [CARD] Save card ready");
+      expect(textRes.stdout).toContain("Example User (person): reacted 👍");
       // Default truncates > 500 chars and strips escape control byte
       expect(textRes.stdout).toContain("\u2026");
       expect(textRes.stdout).not.toContain("\u001b");
@@ -655,8 +790,8 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       expect(fullRes.code).toBe(EXIT_OK);
       expect(fullRes.stdout).toContain("x".repeat(600));
 
-      // --tail 1 in JSON reports sliced events and total_events
-      const tailJson = await run(["show", "TM-1", "--tail", "1", "--json"], sandbox);
+      // --tail 3 in JSON reports sliced events, kind/is_reaction/card_tags, and enriched top-level fields
+      const tailJson = await run(["show", "TM-1", "--tail", "3", "--json"], sandbox);
       expect(tailJson.code).toBe(EXIT_OK);
       const tailDoc = JSON.parse(tailJson.stdout) as {
         task: TaskSummary;
@@ -664,25 +799,36 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         events: Array<Record<string, unknown>>;
         total_events: number;
         resolved_names: Record<string, string>;
+        for_me: boolean;
+        waiting_on: string[];
+        approvals_resolved: string[];
+        next_command: string | null;
       };
       expect(tailDoc.task.key).toBe("TM-1");
       expect(tailDoc.channel?.slug).toBe("brainstorm");
-      expect(tailDoc.events).toHaveLength(1);
-      expect(tailDoc.total_events).toBe(3);
+      expect(tailDoc.events).toHaveLength(3);
+      expect(tailDoc.total_events).toBe(4);
+      expect(tailDoc.events[0]).toMatchObject({ kind: 9, is_reaction: false, card_tags: ["save-card"] });
+      expect(tailDoc.events[2]).toMatchObject({ kind: 7, is_reaction: true, card_tags: [] });
       expect(tailDoc.events[0]).not.toHaveProperty("sig");
       expect(tailDoc.events[0]).not.toHaveProperty("tags");
+      expect(tailDoc.for_me).toBe(true);
+      expect(tailDoc.waiting_on).toEqual(["Example User"]);
+      expect(tailDoc.approvals_resolved).toEqual(["Reviewer One"]);
+      expect(tailDoc.next_command).toBe("soltask -c team approve TM-1");
       expect(tailDoc.resolved_names[TEST_PUBKEY]).toBe("Example User");
+      expect(tailDoc.resolved_names[TEST_OTHER_PUBKEY]).toBe("Reviewer One");
       expect(tailDoc.resolved_names[TEST_MACHINE_PUBKEY]).toBe("Machine Agent");
 
       // --raw includes kind/tags/sig in JSON and prints them in text
       const rawJson = await run(["show", "TM-1", "--raw", "--json"], sandbox);
       expect(rawJson.code).toBe(EXIT_OK);
       const rawDoc = JSON.parse(rawJson.stdout) as { events: NostrEvent[] };
-      expect(rawDoc.events).toHaveLength(3);
+      expect(rawDoc.events).toHaveLength(4);
       expect(rawDoc.events[0]).toMatchObject({ kind: 9, sig: "0".repeat(128) });
       expect(Array.isArray(rawDoc.events[0]?.tags)).toBe(true);
 
-      const rawText = await run(["show", "TM-1", "--raw", "--tail", "1"], sandbox);
+      const rawText = await run(["show", "TM-1", "--raw", "--tail", "2"], sandbox);
       expect(rawText.code).toBe(EXIT_OK);
       expect(rawText.stdout).toContain("kind=9");
       expect(rawText.stdout).toContain("tags=");
@@ -795,6 +941,67 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
 
       expect((await run(["activity", "--limit", "0"], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["activity", "--limit", "201"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["activity", "--type", "invalid"], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["activity", "--task", "   "], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      // UX P1-13: --type (cards, people, failures), --task filter, and event.id tie-breaker
+      const tiedAt = now - 10;
+      fake.state.activity["team"] = [
+        {
+          event: {
+            id: "cc".repeat(32),
+            pubkey: TEST_MACHINE_PUBKEY,
+            created_at: tiedAt,
+            kind: 9,
+            tags: [["h", "ch-brainstorm"], ["merge-review", "1"]],
+            content: "Merge review card",
+            sig: "0".repeat(128),
+          },
+          task: { key: "TM-1", root: "11".repeat(32), title: "Explore caching strategy" },
+        },
+        {
+          event: {
+            id: "bb".repeat(32),
+            pubkey: TEST_PUBKEY,
+            created_at: tiedAt,
+            kind: 9,
+            tags: [["h", "ch-brainstorm"]],
+            content: "reject: missing tests",
+            sig: "0".repeat(128),
+          },
+          task: { key: "TM-1", root: "11".repeat(32), title: "Explore caching strategy" },
+        },
+      ];
+      const byCards = await run(["activity", "--type", "cards", "--json"], sandbox);
+      expect(byCards.code).toBe(EXIT_OK);
+      expect((JSON.parse(byCards.stdout) as { items: Array<{ event: { id: string }; signal: string }> }).items).toMatchObject([
+        { event: { id: "cc".repeat(32) }, signal: "card" },
+      ]);
+
+      const byPeople = await run(["activity", "--type", "people", "--json"], sandbox);
+      expect(byPeople.code).toBe(EXIT_OK);
+      expect((JSON.parse(byPeople.stdout) as { items: Array<{ event: { id: string } }> }).items.map((i) => i.event.id)).toEqual([
+        "bb".repeat(32),
+      ]);
+
+      const byFailures = await run(["activity", "--type", "failures", "--json"], sandbox);
+      expect(byFailures.code).toBe(EXIT_OK);
+      expect((JSON.parse(byFailures.stdout) as { items: Array<{ event: { id: string }; signal: string }> }).items).toMatchObject([
+        { event: { id: "bb".repeat(32) }, signal: "failure" },
+      ]);
+
+      const byTask = await run(["activity", "--task", "ops-1", "--json"], sandbox);
+      expect(byTask.code).toBe(EXIT_OK);
+      expect((JSON.parse(byTask.stdout) as { items: Array<{ task: { key: string } }> }).items.map((i) => i.task.key)).toEqual([
+        "OPS-1",
+      ]);
+
+      // Deterministic event.id tie-breaker when timestamps match ("bb..." < "cc...")
+      const tied = await run(["activity", "-c", "team", "--json"], sandbox);
+      expect((JSON.parse(tied.stdout) as { items: Array<{ event: { id: string } }> }).items.map((i) => i.event.id)).toEqual([
+        "bb".repeat(32),
+        "cc".repeat(32),
+      ]);
 
       fake.state.activity["team"] = [];
       fake.state.activity["ops"] = [];

@@ -273,6 +273,29 @@ describe("draft commands (list, show, create, update, delete, send, retry)", () 
       fake.state.scripted.set("POST /api/drafts", { status: 200, body: {} });
       const badResp = await run(["draft", "create", "--community", "team", "--title", "Missing id"], sandbox);
       expect(badResp.code).toBe(EXIT_RUNTIME);
+      fake.state.scripted.delete("POST /api/drafts");
+
+      // P2-5: multiline explicit --title rejected
+      const multiLineTitle = await run(
+        ["draft", "create", "--community", "team", "--title", "Line 1\nLine 2"],
+        sandbox,
+      );
+      expect(multiLineTitle.code).toBe(EXIT_VALIDATION);
+      expect(multiLineTitle.stderr).toContain("single line");
+
+      // P2-7: draft create honors --wait-live in resolveTargetCommunity
+      fake.state.communityStatusQueue = [
+        { team: "connecting", ops: "live" },
+        { team: "live", ops: "live" },
+      ];
+      fake.requests.length = 0;
+      const waitLiveDraft = await run(
+        ["draft", "create", "--community", "team", "--title", "Wait live draft", "--wait-live", "--json"],
+        sandbox,
+        { sleepFn: async () => undefined },
+      );
+      expect(waitLiveDraft.code).toBe(EXIT_OK);
+      expect(fake.requests.filter((r) => r.path === "/api/communities").length).toBeGreaterThanOrEqual(2);
     });
   });
 
@@ -356,6 +379,10 @@ describe("draft commands (list, show, create, update, delete, send, retry)", () 
       expect((await run(["draft", "update", "draft_0000000001", "--body", "b".repeat(65_537)], sandbox)).code).toBe(
         EXIT_VALIDATION,
       );
+      // P2-5: multiline --title rejected
+      const multiUpdateTitle = await run(["draft", "update", "draft_0000000001", "--title", "One\r\nTwo"], sandbox);
+      expect(multiUpdateTitle.code).toBe(EXIT_VALIDATION);
+      expect(multiUpdateTitle.stderr).toContain("single line");
 
       // Pending delivery -> EXIT_CONFLICT before any PUT
       fake.state.drafts.get("draft_0000000001")!.delivery = { channel: "ch-brainstorm", entry: "brainstorm-lead" };
@@ -744,6 +771,94 @@ describe("draft commands (list, show, create, update, delete, send, retry)", () 
 
       expect(fake.lastRequest("POST", "/api/tasks")).toBeUndefined();
     });
+
+    it("guards pending-delivery overrides (P0-5), enforces UTF-8 65536-byte limit before dry-run (P0-3), handles key:null (P0-2) and partial PUT /meta failures (P1-6)", async () => {
+      const now = Math.floor(Date.now() / 1000);
+
+      // P0-5: draft send rejects --kind / --channel / --entry on pending-delivery draft with EXIT_CONFLICT
+      fake.state.drafts.set("draft_pending001", {
+        id: "draft_pending001",
+        community: "team",
+        body: "Pending draft\n\nDetails",
+        createdAt: now,
+        updatedAt: now,
+        delivery: { channel: "ch-brainstorm", entry: "brainstorm-lead" },
+      });
+      const overrideKind = await run(["draft", "send", "draft_pending001", "--kind", "canon", "--json"], sandbox);
+      expect(overrideKind.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(overrideKind.stdout)).toMatchObject({ ok: false, error: "draft_pending_delivery" });
+      expect((await run(["draft", "send", "draft_pending001", "--channel", "canon"], sandbox)).code).toBe(EXIT_CONFLICT);
+      expect((await run(["draft", "send", "draft_pending001", "--entry", "canon-lead"], sandbox)).code).toBe(EXIT_CONFLICT);
+
+      // P0-3: multi-byte UTF-8 body (< 60,000 chars, > 65,536 bytes when composed with @Agent prefix) fails in dry-run & live!
+      fake.state.drafts.set("draft_utf8heavy1", {
+        id: "draft_utf8heavy1",
+        community: "team",
+        body: `UTF8 title\n\n${"ệ".repeat(21_845)}`, // 21,845 * 3 = 65,535 bytes + title + @Brainstorm Lead > 65,536!
+        createdAt: now,
+        updatedAt: now,
+      });
+      const dryUtf8 = await run(["draft", "send", "draft_utf8heavy1", "--kind", "brainstorm", "--dry-run"], sandbox);
+      expect(dryUtf8.code).toBe(EXIT_VALIDATION);
+      expect(dryUtf8.stderr).toContain("65,536");
+
+      // P0-2: POST /api/tasks returns key: null -> succeeds with key: null, skips PUT /meta with meta_applied: false
+      fake.state.nextCreateKeyNull = true;
+      const keyNullJson = await run(
+        ["draft", "send", "draft_0000000001", "--kind", "brainstorm", "--priority", "high", "--label", "ops", "--json"],
+        sandbox,
+      );
+      expect(keyNullJson.code).toBe(EXIT_OK);
+      expect(JSON.parse(keyNullJson.stdout)).toMatchObject({
+        ok: true,
+        draft_id: "draft_0000000001",
+        key: null,
+        meta_applied: false,
+      });
+      expect(fake.requests.some((r) => r.method === "PUT" && r.path.endsWith("/meta"))).toBe(false);
+
+      // Text mode key: null prints root and emits warning to stderr
+      fake.state.drafts.set("draft_keynull002", {
+        id: "draft_keynull002",
+        community: "team",
+        body: "Key null text mode",
+        createdAt: now,
+        updatedAt: now,
+      });
+      fake.state.nextCreateKeyNull = true;
+      const keyNullText = await run(["draft", "send", "draft_keynull002", "--kind", "brainstorm", "--priority", "urgent"], sandbox);
+      expect(keyNullText.code).toBe(EXIT_OK);
+      expect(keyNullText.stderr).toContain("without assigning a key");
+      expect(keyNullText.stderr).toContain("skipped applying priority/labels");
+
+      // P1-6: PUT /meta fails after POST /api/tasks 201 -> non-retryable structured partial error with key, root, draft_id, meta command
+      fake.state.drafts.set("draft_metafail01", {
+        id: "draft_metafail01",
+        community: "team",
+        body: "Meta partial fail draft",
+        createdAt: now,
+        updatedAt: now,
+      });
+      fake.state.failNextMetaPut = { status: 500, body: { error: "meta_boom" } };
+      const metaFail = await run(
+        ["draft", "send", "draft_metafail01", "--kind", "brainstorm", "--priority", "high", "--label", "urgent-tag", "--json"],
+        sandbox,
+      );
+      expect(metaFail.code).toBe(EXIT_RUNTIME);
+      const failDoc = JSON.parse(metaFail.stdout) as Record<string, unknown>;
+      expect(failDoc).toMatchObject({
+        ok: false,
+        error: "meta_update_failed",
+        partial: true,
+        created: true,
+        community: "team",
+        draft_id: "draft_metafail01",
+        retryable: false,
+      });
+      expect(typeof failDoc["key"]).toBe("string");
+      expect(typeof failDoc["root"]).toBe("string");
+      expect(String(failDoc["message"])).toContain("soltask meta");
+    });
   });
 
   describe("draft retry", () => {
@@ -801,6 +916,81 @@ describe("draft commands (list, show, create, update, delete, send, retry)", () 
         key: "OPS-1",
         community: "ops",
         delivery: { channel: "ch-plan", entry: "plan-agent" },
+      });
+
+      // P1-13 + P0-3 + P0-2 + P1-6 on draft retry: --priority, --labels, --label, UTF-8 byte check, key:null, partial meta fail
+      fake.state.drafts.set("draft_retry_meta", {
+        id: "draft_retry_meta",
+        community: "team",
+        body: "Retry with meta\n\nDetails",
+        createdAt: now,
+        updatedAt: now,
+        delivery: { channel: "ch-brainstorm", entry: "brainstorm-lead" },
+      });
+      const retryDryMeta = await run(
+        ["draft", "retry", "draft_retry_meta", "--priority", "high", "--labels", "a,b", "--label", "c", "--dry-run", "--json"],
+        sandbox,
+      );
+      expect(retryDryMeta.code).toBe(EXIT_OK);
+      expect(JSON.parse(retryDryMeta.stdout)).toMatchObject({
+        ok: true,
+        dry_run: true,
+        meta: { priority: "high", labels: ["a", "b", "c"] },
+      });
+
+      const retryLiveMeta = await run(
+        ["draft", "retry", "draft_retry_meta", "--priority", "high", "--labels", "a,b", "--label", "c", "--json"],
+        sandbox,
+      );
+      expect(retryLiveMeta.code).toBe(EXIT_OK);
+      const retryDoc = JSON.parse(retryLiveMeta.stdout) as { key: string; root: string; priority: string; labels: string[] };
+      expect(retryDoc).toMatchObject({ priority: "high", labels: ["a", "b", "c"] });
+      expect(fake.state.tasks.get(`team:${retryDoc.root}`)?.summary).toMatchObject({ priority: "high", labels: ["a", "b", "c"] });
+
+      // UTF-8 byte limit on draft retry before dry-run
+      fake.state.drafts.set("draft_retry_utf8", {
+        id: "draft_retry_utf8",
+        community: "team",
+        body: `Title\n\n${"ệ".repeat(21_845)}`,
+        createdAt: now,
+        updatedAt: now,
+        delivery: { channel: "ch-brainstorm", entry: "brainstorm-lead" },
+      });
+      expect((await run(["draft", "retry", "draft_retry_utf8", "--dry-run"], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      // key: null on draft retry
+      fake.state.drafts.set("draft_retry_null", {
+        id: "draft_retry_null",
+        community: "team",
+        body: "Retry key null",
+        createdAt: now,
+        updatedAt: now,
+        delivery: { channel: "ch-brainstorm", entry: "brainstorm-lead" },
+      });
+      fake.state.nextCreateKeyNull = true;
+      const retryNull = await run(["draft", "retry", "draft_retry_null", "--priority", "urgent", "--json"], sandbox);
+      expect(retryNull.code).toBe(EXIT_OK);
+      expect(JSON.parse(retryNull.stdout)).toMatchObject({ ok: true, key: null, meta_applied: false });
+
+      // partial PUT /meta fail on draft retry
+      fake.state.drafts.set("draft_retry_pmet", {
+        id: "draft_retry_pmet",
+        community: "team",
+        body: "Retry partial meta fail",
+        createdAt: now,
+        updatedAt: now,
+        delivery: { channel: "ch-brainstorm", entry: "brainstorm-lead" },
+      });
+      fake.state.failNextMetaPut = { status: 503, body: { error: "meta_down" } };
+      const retryMetaFail = await run(["draft", "retry", "draft_retry_pmet", "--priority", "urgent", "--json"], sandbox);
+      expect(retryMetaFail.code).toBe(EXIT_RUNTIME);
+      expect(JSON.parse(retryMetaFail.stdout)).toMatchObject({
+        ok: false,
+        error: "meta_update_failed",
+        partial: true,
+        created: true,
+        draft_id: "draft_retry_pmet",
+        retryable: false,
       });
 
       // Unexpected server response missing key/root fails cleanly on retry and send

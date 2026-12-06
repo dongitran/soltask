@@ -31,11 +31,10 @@ interface GlobalInstallFixture {
 function makeGlobalInstall(initialVersion = VERSION): GlobalInstallFixture {
   const root = tempDir();
   const prefix = join(root, "prefix");
-  const pkgDir = join(prefix, "lib", "node_modules", "soltask");
-  const binDir = join(prefix, "bin");
+  const isWin = process.platform === "win32";
+  const pkgDir = isWin ? join(prefix, "node_modules", "soltask") : join(prefix, "lib", "node_modules", "soltask");
   const homeDir = join(root, "home");
   mkdirSync(join(pkgDir, "dist"), { recursive: true });
-  mkdirSync(binDir, { recursive: true });
   mkdirSync(homeDir, { recursive: true });
 
   const setVersion = (version: string): void => {
@@ -44,8 +43,17 @@ function makeGlobalInstall(initialVersion = VERSION): GlobalInstallFixture {
   setVersion(initialVersion);
   writeFileSync(join(pkgDir, "dist", "index.js"), "#!/usr/bin/env node\n");
 
-  const binPath = process.platform === "win32" ? join(pkgDir, "dist", "index.js") : join(binDir, "soltask");
-  if (process.platform !== "win32") {
+  let binPath: string;
+  if (isWin) {
+    writeFileSync(join(prefix, "soltask.cmd"), "@echo off\r\n");
+    const npmBinDir = join(prefix, "node_modules", "npm", "bin");
+    mkdirSync(npmBinDir, { recursive: true });
+    writeFileSync(join(npmBinDir, "npm-cli.js"), "");
+    binPath = join(pkgDir, "dist", "index.js");
+  } else {
+    const binDir = join(prefix, "bin");
+    mkdirSync(binDir, { recursive: true });
+    binPath = join(binDir, "soltask");
     symlinkSync(join(pkgDir, "dist", "index.js"), binPath);
   }
   return { root, binPath, pkgDir, homeDir, setVersion };
@@ -73,7 +81,7 @@ function runtimeFor(fixture: GlobalInstallFixture, overrides: Partial<SelfUpdate
     binPath: fixture.binPath,
     execPath: process.execPath,
     execArgv: [],
-    platform: "linux",
+    platform: process.platform,
     homeDirectory: fixture.homeDir,
     hostname: () => "testhost",
     now: () => new Date("2026-12-07T00:00:00.000Z"),
@@ -340,6 +348,7 @@ describe("soltask self-update command", () => {
     // Would not install (local checkout)
     const localDry = await run(["self-update", "--dry-run"], sandbox, {
       selfUpdate: runtimeFor(fixture, {
+        platform: "linux",
         binPath: "/opt/repos/soltask/dist/index.js",
         realpath: (p) => p,
         exists: (p) => p === "/opt/repos/soltask/package.json",
@@ -371,6 +380,7 @@ describe("soltask self-update command", () => {
     // Local checkout -> skipped (exit 0)
     const localRes = await run(["self-update", "--json"], sandbox, {
       selfUpdate: runtimeFor(fixture, {
+        platform: "linux",
         binPath: "/opt/repos/soltask/dist/index.js",
         realpath: (p) => p,
         exists: (p) => p === "/opt/repos/soltask/package.json",
@@ -388,6 +398,7 @@ describe("soltask self-update command", () => {
     // npx ephemeral runner -> skipped (exit 0)
     const npxRes = await run(["self-update", "--json"], sandbox, {
       selfUpdate: runtimeFor(fixture, {
+        platform: "linux",
         binPath: "/opt/cache/_npx/abc123/node_modules/soltask/dist/index.js",
         realpath: (p) => p,
         exists: (p) => p === "/opt/cache/_npx/abc123/node_modules/soltask/package.json",

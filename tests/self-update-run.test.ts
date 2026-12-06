@@ -49,11 +49,10 @@ interface Fixture {
 function makeGlobalFixture(initialVersion = "0.2.1"): Fixture {
   const root = tempDir();
   const prefix = join(root, "prefix");
-  const pkgDir = join(prefix, "lib", "node_modules", "soltask");
-  const binDir = join(prefix, "bin");
+  const isWin = process.platform === "win32";
+  const pkgDir = isWin ? join(prefix, "node_modules", "soltask") : join(prefix, "lib", "node_modules", "soltask");
   const homeDir = join(root, "home");
   mkdirSync(join(pkgDir, "dist"), { recursive: true });
-  mkdirSync(binDir, { recursive: true });
   mkdirSync(homeDir, { recursive: true });
 
   const setInstalledVersion = (version: string): void => {
@@ -61,8 +60,20 @@ function makeGlobalFixture(initialVersion = "0.2.1"): Fixture {
   };
   setInstalledVersion(initialVersion);
   writeFileSync(join(pkgDir, "dist", "index.js"), "#!/usr/bin/env node\n");
-  const binPath = join(binDir, "soltask");
-  symlinkSync(join(pkgDir, "dist", "index.js"), binPath);
+
+  let binPath: string;
+  if (isWin) {
+    writeFileSync(join(prefix, "soltask.cmd"), "@echo off\r\n");
+    const npmBinDir = join(prefix, "node_modules", "npm", "bin");
+    mkdirSync(npmBinDir, { recursive: true });
+    writeFileSync(join(npmBinDir, "npm-cli.js"), "");
+    binPath = join(pkgDir, "dist", "index.js");
+  } else {
+    const binDir = join(prefix, "bin");
+    mkdirSync(binDir, { recursive: true });
+    binPath = join(binDir, "soltask");
+    symlinkSync(join(pkgDir, "dist", "index.js"), binPath);
+  }
 
   const configPath = join(root, "cfg", "config.json");
   const statePath = updateStatePath(configPath);
@@ -93,7 +104,7 @@ function baseRuntime(fixture: Fixture, overrides: Partial<SelfUpdateRuntime> = {
     args: ["templates", "--json"],
     execPath: process.execPath,
     execArgv: [],
-    platform: "linux",
+    platform: process.platform,
     homeDirectory: fixture.homeDir,
     hostname: () => "test-host",
     now: () => new Date("2026-12-06T12:00:00.000Z"),
@@ -541,6 +552,7 @@ describe("runManualSelfUpdate, formatSelfUpdateStatusLines, and describeOutcome"
     const localReport = await runManualSelfUpdate(
       { configPath: fixture.configPath, currentVersion: "0.2.1" },
       baseRuntime(fixture, {
+        platform: "linux",
         binPath: "/opt/repos/soltask/dist/index.js",
         realpath: (p) => p,
         exists: (p) => p === "/opt/repos/soltask/package.json",
@@ -605,6 +617,7 @@ describe("runManualSelfUpdate, formatSelfUpdateStatusLines, and describeOutcome"
     const checkLocal = await runManualSelfUpdate(
       { configPath: join(fixture.root, "ro-check", "config.json"), currentVersion: "0.2.1", dryRun: true },
       baseRuntime(fixture, {
+        platform: "linux",
         binPath: "/opt/repos/soltask/dist/index.js",
         realpath: (p) => p,
         exists: (p) => p === "/opt/repos/soltask/package.json",
@@ -616,6 +629,7 @@ describe("runManualSelfUpdate, formatSelfUpdateStatusLines, and describeOutcome"
     const checkUnknown = await runManualSelfUpdate(
       { configPath: join(fixture.root, "ro-check", "config.json"), currentVersion: "0.2.1", checkOnly: true },
       baseRuntime(fixture, {
+        platform: "linux",
         binPath: "/nonexistent/bin",
         realpath: () => {
           throw new Error("ENOENT");

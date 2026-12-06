@@ -100,7 +100,7 @@ export interface EventSignal {
   word?: "accepted" | "rejected" | "done";
 }
 
-const mentionPatterns = new WeakMap<readonly string[], RegExp>();
+const mentionPatterns = new WeakMap<readonly string[], RegExp | null>();
 
 /** Strips leading `@Agent Name` mentions from a person's reply (longest name first). */
 export function stripMention(text: string, names: readonly string[]): string {
@@ -110,10 +110,10 @@ export function stripMention(text: string, names: readonly string[]): string {
       .filter((name) => name !== "")
       .sort((a, b) => b.length - a.length)
       .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-    re = alternatives.length > 0 ? new RegExp(`^(?:@(?:${alternatives.join("|")})[\\s,:]*)+`, "u") : /^(?!)/u;
+    re = alternatives.length > 0 ? new RegExp(`^(?:@(?:${alternatives.join("|")})[\\s,:]*)+`, "u") : null;
     mentionPatterns.set(names, re);
   }
-  return text.replace(re, "").trim();
+  return (re === null ? text : text.replace(re, "")).trim();
 }
 
 /** Thread root ID of an event (`root`-marked `e` tag, else `reply`-marked `e` tag, else the event itself). */

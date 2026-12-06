@@ -1,4 +1,3 @@
-import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { ApiClient, type ApiClientOptions } from "../client.js";
 import { buildMissingAuthHint, createCookieRenewalHandler } from "../cli.js";
@@ -9,27 +8,23 @@ import {
   SESSION_CONFIG_KEYS,
   configPermWarning,
   hasEnvCredentials,
-  hasSavedCredentials,
   inspectConfigFile,
   isNonLoopbackHttp,
   isSafeCookieValue,
   isSafeHeaderValue,
   isWithinServerScope,
-  loadConfig,
   normalizeServerUrl,
   resolveServer,
   resolveSession,
-  sameServerScope,
-  saveConfig,
-  withoutSessionFields,
   type CookieSessionAuth,
 } from "../config.js";
+import { clearSessionIfMatching, saveSession } from "../config-store.js";
 import type { CommandContext, CommandSpec, InputStream, OptionSpec } from "../context.js";
 import { CliError, EXIT_AUTH, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
-import { readUtf8File } from "../fsutil.js";
+import { readUtf8FileWithStat } from "../fsutil.js";
 import { displayText, emitJson, errOut, formatTable, out } from "../output.js";
 import type { CommunityView, MeCommunity, MeProfile, MeResponse } from "../types.js";
-import { errorMessage, isObject, nonEmptyString, stripControls, utcNowIso, type JsonObject } from "../util.js";
+import { errorMessage, isObject, nonEmptyString, stripControls, type JsonObject } from "../util.js";
 import { PROGRAM, PROTOCOL_VERSION } from "../version.js";
 
 const MIN_NODE_MAJOR = 22;
@@ -55,20 +50,13 @@ async function readSecretFromStdin(stream: InputStream, maxBytes: number = MAX_S
 
 function readSecretFromFile(ctx: CommandContext, rawPath: string): string {
   const resolvedPath = resolve(ctx.io.cwd, rawPath.trim());
-  const content = readUtf8File(resolvedPath, MAX_SECRET_BYTES, ctx.io.platform).trim();
-  if (ctx.io.platform !== "win32") {
-    try {
-      const mode = statSync(resolvedPath).mode & 0o777;
-      if ((mode & 0o077) !== 0) {
-        errOut(
-          `Warning: secret key file ${displayText(resolvedPath)} has loose permissions (0${mode.toString(8)}); run chmod 600 on it.`,
-        );
-      }
-    } catch {
-      // Best-effort permission check after reading.
-    }
+  const { text, mode } = readUtf8FileWithStat(resolvedPath, MAX_SECRET_BYTES, ctx.io.platform);
+  if (ctx.io.platform !== "win32" && (mode & 0o077) !== 0) {
+    errOut(
+      `Warning: secret key file ${displayText(resolvedPath)} has loose permissions (0${mode.toString(8)}); run chmod 600 on it.`,
+    );
   }
-  return content;
+  return text.trim();
 }
 
 type NsecSource = "nsec-stdin" | "nsec-file" | "nsec-flag" | "env";
@@ -138,6 +126,11 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
   }
 
   const chosen = selectNsecSource(ctx);
+  if (chosen.source === "nsec-flag" && !g.json) {
+    errOut(
+      "Warning: passing --nsec on the command line can expose your secret key in shell history and process lists (ps). Prefer --nsec-stdin, --nsec-file, or SOLTASK_NSEC.",
+    );
+  }
 
   if (g.dryRun) {
     if (chosen.source === "nsec-file" && chosen.filePath !== undefined) {
@@ -186,6 +179,7 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
   }
 
   const anonymous = new ApiClient(serverUrl, null, io.clientOptions);
+  const signInStartedAt = Date.now();
   const { data, cookie } = await anonymous.signIn(nsec);
 
   if (cookie === null || cookie.cleared || cookie.name === "" || cookie.value === "") {
@@ -234,32 +228,18 @@ export async function cmdLogin(ctx: CommandContext): Promise<number> {
 
   let persistedCommunity: string | undefined;
   try {
-    const latestCfg = loadConfig(ctx.configPath);
-    const oldServer = nonEmptyString(latestCfg["server"]);
-    const saved: JsonObject = {
-      ...latestCfg,
-      server: serverUrl,
-      cookie_name: cookie.name,
-      cookie_value: cookie.value,
+    const saved = saveSession(ctx.configPath, {
+      serverUrl,
+      cookieName: cookie.name,
+      cookieValue: cookie.value,
       unlock,
       pubkey,
       profile,
       communities,
-      saved_at: utcNowIso(),
-    };
-    if (requestedCommunity !== undefined) {
-      saved["community"] = requestedCommunity;
-    } else if (oldServer !== undefined && !sameServerScope(oldServer, serverUrl)) {
-      const staleCommunity = nonEmptyString(saved["community"]);
-      if (staleCommunity !== undefined && !communities.some((c) => c.id === staleCommunity)) {
-        delete saved["community"];
-      }
-    }
-    delete saved["token"];
-    delete saved["nsec"];
-
-    saveConfig(ctx.configPath, saved);
-    persistedCommunity = nonEmptyString(saved["community"]);
+      ...(requestedCommunity === undefined ? {} : { requestedCommunity }),
+      issuedAtMs: signInStartedAt,
+    });
+    persistedCommunity = saved.community;
   } catch (err) {
     await new ApiClient(serverUrl, rollbackSession, io.clientOptions).signOut().catch(() => undefined);
     throw err;
@@ -363,42 +343,18 @@ export async function cmdLogout(ctx: CommandContext): Promise<number> {
 
   let configCleared = false;
   if (clearsSavedLogin) {
-    const latestCfg = loadConfig(ctx.configPath);
-    let canClear = localOnly;
-    let newerSessionDetected = false;
-    if (!canClear) {
-      const diskServer = nonEmptyString(latestCfg["server"]);
-      const diskUnlock = nonEmptyString(latestCfg["unlock"]);
-      const diskToken = nonEmptyString(latestCfg["token"]);
-      const serverStillMatches =
-        serverUrl === null || diskServer === undefined || isWithinServerScope(serverUrl, diskServer);
-      if (!serverStillMatches && hasSavedCredentials(latestCfg)) {
-        newerSessionDetected = true;
-      } else if (expectedUnlock !== undefined) {
-        if (diskUnlock === expectedUnlock) {
-          canClear = true;
-        } else if (hasSavedCredentials(latestCfg)) {
-          newerSessionDetected = true;
-        }
-      } else if (expectedToken !== undefined) {
-        if (diskToken === expectedToken && diskUnlock === undefined) {
-          canClear = true;
-        } else if (hasSavedCredentials(latestCfg)) {
-          newerSessionDetected = true;
-        }
-      } else if (hasSavedCredentials(latestCfg)) {
-        newerSessionDetected = true;
-      } else {
-        canClear = true;
-      }
-    }
-    if (canClear) {
-      const { config, removed } = withoutSessionFields(latestCfg);
-      if (removed) {
-        saveConfig(ctx.configPath, config);
-        configCleared = true;
-      }
-    } else if (newerSessionDetected) {
+    const cleared = clearSessionIfMatching(
+      ctx.configPath,
+      localOnly
+        ? "force"
+        : {
+            serverUrl,
+            ...(expectedUnlock === undefined ? {} : { unlock: expectedUnlock }),
+            ...(expectedToken === undefined ? {} : { token: expectedToken }),
+          },
+    );
+    configCleared = cleared.cleared;
+    if (cleared.newerSessionDetected) {
       const preservedNote = "A newer session was saved while logging out; local config preserved.";
       note = note === "" ? preservedNote : `${note} ${preservedNote}`;
     }
@@ -431,7 +387,7 @@ export async function cmdWhoami(ctx: CommandContext): Promise<number> {
   const validated = validateMeResponse(me);
 
   if (ctx.global.json) {
-    emitJson({ server: client.serverUrl, ...me, profile: validated.profile });
+    emitJson({ ...me, profile: validated.profile, server: client.serverUrl });
     return EXIT_OK;
   }
 

@@ -1246,6 +1246,7 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const byCards = await run(["activity", "--type", "cards", "--json"], sandbox);
       expect(byCards.code).toBe(EXIT_OK);
       expect((JSON.parse(byCards.stdout) as { items: Array<{ event: { id: string }; signal: string }> }).items).toMatchObject([
+        { event: { id: "bb".repeat(32) }, signal: "reject" },
         { event: { id: "cc".repeat(32) }, signal: "card" },
       ]);
 
@@ -1255,10 +1256,37 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         "bb".repeat(32),
       ]);
 
+      // Protocol failures only (not human prose or reject/canceled!)
+      fake.state.activity["team"].push(
+        {
+          event: {
+            id: "dd".repeat(32),
+            pubkey: TEST_AGENT_BRAINSTORM_PUBKEY,
+            created_at: tiedAt - 1,
+            kind: 9,
+            tags: [["h", "ch-brainstorm"]],
+            content: "⛔ CI BLOCKED — pipeline failed on MR !9",
+            sig: "0".repeat(128),
+          },
+          task: { key: "TM-1", root: "11".repeat(32), title: "Explore caching strategy" },
+        },
+        {
+          event: {
+            id: "ee".repeat(32),
+            pubkey: TEST_PUBKEY,
+            created_at: tiedAt - 2,
+            kind: 9,
+            tags: [["h", "ch-brainstorm"], ["e", "11".repeat(32), "", "reply"]],
+            content: "Both blockers resolved, fixing previous failed job",
+            sig: "0".repeat(128),
+          },
+          task: { key: "TM-1", root: "11".repeat(32), title: "Explore caching strategy" },
+        },
+      );
       const byFailures = await run(["activity", "--type", "failures", "--json"], sandbox);
       expect(byFailures.code).toBe(EXIT_OK);
       expect((JSON.parse(byFailures.stdout) as { items: Array<{ event: { id: string }; signal: string }> }).items).toMatchObject([
-        { event: { id: "bb".repeat(32) }, signal: "failure" },
+        { event: { id: "dd".repeat(32) }, signal: "ci-blocked" },
       ]);
 
       const byTask = await run(["activity", "--task", "ops-1", "--json"], sandbox);
@@ -1267,9 +1295,16 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
         "OPS-1",
       ]);
 
+      // Scoped <community>:<key> filter in activity --task
+      const byScopedTask = await run(["activity", "--task", "team:TM-1", "--json"], sandbox);
+      expect(byScopedTask.code).toBe(EXIT_OK);
+      const scopedItems = (JSON.parse(byScopedTask.stdout) as { items: Array<{ community: string; task: { key: string } }> }).items;
+      expect(scopedItems.length).toBeGreaterThan(0);
+      expect(scopedItems.every((i) => i.community === "team" && i.task.key === "TM-1")).toBe(true);
+
       // Deterministic event.id tie-breaker when timestamps match ("bb..." < "cc...")
       const tied = await run(["activity", "-c", "team", "--json"], sandbox);
-      expect((JSON.parse(tied.stdout) as { items: Array<{ event: { id: string } }> }).items.map((i) => i.event.id)).toEqual([
+      expect((JSON.parse(tied.stdout) as { items: Array<{ event: { id: string } }> }).items.slice(0, 2).map((i) => i.event.id)).toEqual([
         "bb".repeat(32),
         "cc".repeat(32),
       ]);
@@ -1342,6 +1377,112 @@ describe("read commands (communities, overview, templates, list, inbox, show, ag
       const emptyOverview = await run(["overview"], sandbox);
       expect(emptyOverview.code).toBe(EXIT_OK);
       expect(emptyOverview.stdout).toContain("No communities configured.");
+    });
+
+    it("rejects empty filter strings, omits COMMUNITY in single-community inbox, always emits total_events + tie-breaker/reactions in show, renders never vs - in agents, and parallelizes Wave 1 fetches", async () => {
+      await signIn(fake, sandbox);
+
+      // 1. Explicit empty string flags rejected with EXIT_VALIDATION
+      expect((await run(["list", "--col", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--priority", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["list", "--reason", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+      expect((await run(["agents", "--status", ""], sandbox)).code).toBe(EXIT_VALIDATION);
+
+      // list --help documents reason types
+      const listHelp = await run(["list", "--help"], sandbox);
+      expect(listHelp.stdout).toContain("approve, answer, publish, decide, nudge, retry, unblock");
+
+      // 2. Single-community inbox omits redundant COMMUNITY column, multi-community keeps it
+      const singleInboxText = await run(["inbox", "-c", "team"], sandbox);
+      expect(singleInboxText.code).toBe(EXIT_OK);
+      expect(singleInboxText.stdout).not.toContain("COMMUNITY");
+      const multiInboxText = await run(["inbox"], sandbox);
+      expect(multiInboxText.code).toBe(EXIT_OK);
+      expect(multiInboxText.stdout).toContain("COMMUNITY");
+
+      // 3. show --json always includes total_events (even without --tail), sorts tied timestamps by id, renders empty '+' reaction and target
+      const root1 = "11".repeat(32);
+      const task1 = fake.state.tasks.get(`team:${root1}`)!;
+      const tieTs = Math.floor(Date.now() / 1000) - 5;
+      task1.events.push(
+        {
+          id: "fe".repeat(32),
+          pubkey: TEST_PUBKEY,
+          created_at: tieTs,
+          kind: 7,
+          tags: [["e", root1]],
+          content: "",
+          sig: "0".repeat(128),
+        },
+        {
+          id: "fa".repeat(32),
+          pubkey: TEST_PUBKEY,
+          created_at: tieTs,
+          kind: 9,
+          tags: [["e", root1, "", "reply"]],
+          content: "Earlier ID at same second",
+          sig: "0".repeat(128),
+        },
+      );
+      const showJson = await run(["show", "-c", "team", "TM-1", "--json"], sandbox);
+      expect(showJson.code).toBe(EXIT_OK);
+      const showDoc = JSON.parse(showJson.stdout) as { total_events: number; events: Array<{ id: string }> };
+      expect(showDoc.total_events).toBe(task1.events.length);
+      const lastTwoIds = showDoc.events.slice(-2).map((e) => e.id);
+      expect(lastTwoIds).toEqual(["fa".repeat(32), "fe".repeat(32)]);
+
+      const showText = await run(["show", "-c", "team", "TM-1"], sandbox);
+      expect(showText.code).toBe(EXIT_OK);
+      expect(showText.stdout).toContain(`reacted + (on ${root1.slice(0, 8)})`);
+
+      // 4. agents renders 'never' for unchecked acp agents vs '-' for non-acp keys, and offline machine stays 'key'
+      const teamAgents = fake.state.agents["team"]!;
+      teamAgents.push({
+        id: "unchecked-acp",
+        name: "Unchecked ACP",
+        kind: "acp",
+        home: "#general",
+        channels: ["general"],
+        description: "Never checked ACP",
+        pubkey: "9".repeat(64),
+        presence: "online",
+        tasks: [],
+        checked: null,
+      });
+      const machineAgent = teamAgents.find((a) => a.kind === "machine")!;
+      machineAgent.presence = "offline";
+      machineAgent.checked = null;
+      const agentsText = await run(["agents", "-c", "team"], sandbox);
+      expect(agentsText.code).toBe(EXIT_OK);
+      const acpLine = agentsText.stdout.split("\n").find((l) => l.includes("unchecked-acp")) ?? "";
+      const machineLine = agentsText.stdout.split("\n").find((l) => l.includes(machineAgent.id)) ?? "";
+      expect(acpLine).toContain("never");
+      expect(machineLine).toContain("key");
+      expect(machineLine).not.toContain("never");
+
+      // 5. Wave 1 parallelization probe: inbox, activity, list --q, agents, and show all issue Wave 1 calls concurrently when -c is set
+      const measureMaxConcurrent = async (args: string[]): Promise<number> => {
+        let inFlight = 0;
+        let maxInFlight = 0;
+        const trackedFetch: typeof fetch = async (input, init) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 15));
+          try {
+            return await fetch(input, init);
+          } finally {
+            inFlight -= 1;
+          }
+        };
+        const res = await run(args, sandbox, { clientOptions: { fetchFn: trackedFetch } });
+        expect(res.code).toBe(EXIT_OK);
+        return maxInFlight;
+      };
+      expect(await measureMaxConcurrent(["inbox", "-c", "team", "--json"])).toBeGreaterThanOrEqual(3);
+      expect(await measureMaxConcurrent(["activity", "-c", "team", "--json"])).toBeGreaterThanOrEqual(4);
+      expect(await measureMaxConcurrent(["list", "-c", "team", "--q", "caching", "--json"])).toBeGreaterThanOrEqual(3);
+      expect(await measureMaxConcurrent(["agents", "-c", "team", "--json"])).toBeGreaterThanOrEqual(2);
+      expect(await measureMaxConcurrent(["show", `team:${root1}`, "--json"])).toBeGreaterThanOrEqual(4);
     });
   });
 });

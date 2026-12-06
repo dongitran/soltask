@@ -333,9 +333,12 @@ describe("ApiClient against fake server", () => {
       jsonBody: { community: "team", body: "Draft title\n\nBody" },
     });
     expect(draft.body.id).toMatch(/^[\w-]{16}$/);
-    const putDraft = await client.request("PUT", `/api/drafts/${draft.body.id}`, { jsonBody: { body: "Updated title" } });
+    const putDraft = await client.request("PUT", `/api/drafts/${draft.body.id}`, {
+      jsonBody: { body: "Updated title" },
+      allowEmpty: true,
+    });
     expect(putDraft.status).toBe(204);
-    const delDraft = await client.request("DELETE", `/api/drafts/${draft.body.id}`);
+    const delDraft = await client.request("DELETE", `/api/drafts/${draft.body.id}`, { allowEmpty: true });
     expect(delDraft.status).toBe(204);
 
     // Agents, people, activity
@@ -852,7 +855,7 @@ describe("ApiClient against fake server", () => {
             controller.enqueue(enc.encode('event: task\r\ndata: {"bad":true}\r\n\r\n'));
             controller.enqueue(enc.encode('event: typing\r\ndata: {"bad":true}\r\n\r\n'));
             controller.enqueue(enc.encode('event: status\r\ndata: {"bad":true}\r\n\r\n'));
-            // Final frame without trailing blank line still flushes on EOF
+            // Final frame without trailing blank line MUST be discarded on EOF (WHATWG SSE §9.2.5/6)
             controller.enqueue(enc.encode('event: status\r\ndata: {"community":"team","state":"live","degradedSince":null}'));
             controller.close();
           },
@@ -864,7 +867,7 @@ describe("ApiClient against fake server", () => {
     for await (const ev of sseClient.streamEvents()) {
       frames.push(ev);
     }
-    expect(frames).toEqual([{ event: "status", data: { community: "team", state: "live", degradedSince: null } }]);
+    expect(frames).toEqual([]);
 
     // waitUntilLive aborted during sleep stops cleanly
     const waitAc = new AbortController();
@@ -1070,5 +1073,158 @@ describe("ApiClient against fake server", () => {
       expect((err as CliError).retryable).toBe(true);
       expect((err as CliError).message).toContain(String(MAX_SSE_EVENT_BYTES));
     }
+  });
+
+  it("enforces opt-in allowEmpty on 204/205, runtime response shape guards, HTTP-date Retry-After, and strips retry_after when non-retryable", async () => {
+    // 1. HTTP-date Retry-After support in retryDelayMs
+    const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+    expect(retryDelayMs("Mon, 01 Jun 2026 12:00:03 GMT", now)).toBe(3_000);
+    expect(retryDelayMs("Mon, 01 Jun 2026 11:59:55 GMT", now)).toBe(0);
+    expect(retryDelayMs("Mon, 01 Jun 2026 12:00:10 GMT", now)).toBeNull();
+
+    // 2. Unexpected 204/205 without allowEmpty: true throws invalid_response
+    const empty204Client = new ApiClient("https://board.example.com", session, {
+      fetchFn: async () => new Response(null, { status: 204 }),
+    });
+    await expect(empty204Client.request("GET", "/api/tasks", { query: { community: "team" } })).rejects.toMatchObject({
+      exitCode: EXIT_RUNTIME,
+      payload: { error: "invalid_response" },
+    });
+
+    // 3. Runtime shape guards reject malformed responses on core GET endpoints
+    const badEndpoints: Array<[string, Record<string, unknown>]> = [
+      ["/api/tasks", { ok: true }],
+      ["/api/tasks/team/root1", { task: { key: "TM-1" } }],
+      ["/api/agents", { ok: true }],
+      ["/api/people", { ok: true }],
+      ["/api/activity", { events: [] }],
+    ];
+    for (const [path, body] of badEndpoints) {
+      const badClient = new ApiClient("https://board.example.com", session, {
+        fetchFn: async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }),
+      });
+      await expect(badClient.request("GET", path)).rejects.toMatchObject({
+        exitCode: EXIT_RUNTIME,
+        payload: { error: "invalid_response" },
+      });
+    }
+
+    // 4. buildHttpError strips raw server retry_after when retryable === false
+    const nonRetryableClient = new ApiClient("https://board.example.com", session, {
+      fetchFn: async () =>
+        new Response(JSON.stringify({ error: "quota_exceeded", message: "Locked", retry_after: 42 }), {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    try {
+      await nonRetryableClient.request("POST", "/api/tasks/team/root1/messages", { jsonBody: { text: "hi" } });
+      expect.unreachable("should fail with 409");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      const json = errorToJson(err as CliError);
+      expect(json["retryable"]).toBe(false);
+      expect(json).not.toHaveProperty("retry_after");
+    }
+  });
+
+  it("hardens SSE against stalled 502 bodies, idle socket hangs, data-before-event, empty chunks between CR/LF, and retry directives", async () => {
+    // 1. Handshake timer remains active across a stalled !response.ok (502) error body
+    let stalledCanceled = false;
+    const stalled502Fetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start() {
+            // Never enqueues or closes (simulates stalled proxy 502 body)
+          },
+          cancel() {
+            stalledCanceled = true;
+          },
+        }),
+        { status: 502, headers: { "content-type": "text/html" } },
+      );
+    const stalled502Client = new ApiClient("https://board.example.com", session, {
+      timeoutMs: 40,
+      fetchFn: stalled502Fetch,
+    });
+    try {
+      for await (const _ev of stalled502Client.streamEvents()) {
+        // unreachable
+      }
+      expect.unreachable("should time out stalled 502 body");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(true);
+      expect((err as CliError).message).toContain("timed out");
+    }
+    expect(stalledCanceled).toBe(true);
+
+    // 2. SSE idle watchdog resets on keepalive comments and aborts silent stalled sockets with sse_idle_timeout
+    let idleCanceled = false;
+    const idleStallFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            // Send two keepalives at 25ms & 50ms (within 60ms idle window), then stall silently
+            setTimeout(() => controller.enqueue(enc.encode(": keepalive\n")), 20);
+            setTimeout(() => controller.enqueue(enc.encode(": keepalive\n")), 40);
+          },
+          cancel() {
+            idleCanceled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    const idleClient = new ApiClient("https://board.example.com", session, {
+      timeoutMs: 500,
+      sseIdleTimeoutMs: 65,
+      fetchFn: idleStallFetch,
+    });
+    const idleStart = Date.now();
+    try {
+      for await (const _ev of idleClient.streamEvents()) {
+        // unreachable
+      }
+      expect.unreachable("should fire sse_idle_timeout");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).retryable).toBe(true);
+      expect((err as CliError).payload["error"]).toBe("sse_idle_timeout");
+      // Must have survived the keepalives (~40ms) before timing out (~40ms + 65ms = 105ms)
+      expect(Date.now() - idleStart).toBeGreaterThanOrEqual(80);
+    }
+    expect(idleCanceled).toBe(true);
+
+    // 3. WHATWG §9.2.6: data-before-event, empty chunk between \r and \n, and bounded retry: hints
+    const retryHints: number[] = [];
+    const whatwgFetch: typeof fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            // data: BEFORE event:
+            controller.enqueue(enc.encode('data: {"community":"team","root":"r_before","version":7}\nevent: task\n\n'));
+            // \r at chunk end -> empty chunk -> \n at next chunk start (must NOT emit phantom blank line!)
+            controller.enqueue(enc.encode("event: task\r"));
+            controller.enqueue(new Uint8Array(0));
+            controller.enqueue(enc.encode('\ndata: {"community":"team","root":"r_empty_chunk","version":8}\r\n\r\n'));
+            // retry: directives (valid, too small -> clamped 200, too large -> clamped 60000, invalid -> ignored)
+            controller.enqueue(enc.encode("retry: 50\nretry: 1500\nretry: 999999\nretry: abc\nretry: -5\n\n"));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    const whatwgClient = new ApiClient("https://board.example.com", session, { fetchFn: whatwgFetch });
+    const whatwgEvents: StreamEvent[] = [];
+    for await (const ev of whatwgClient.streamEvents({ onRetryHint: (ms) => retryHints.push(ms) })) {
+      whatwgEvents.push(ev);
+    }
+    expect(whatwgEvents).toEqual([
+      { event: "task", data: { community: "team", root: "r_before", version: 7 } },
+      { event: "task", data: { community: "team", root: "r_empty_chunk", version: 8 } },
+    ]);
+    expect(retryHints).toEqual([200, 1_500, 60_000]);
   });
 });

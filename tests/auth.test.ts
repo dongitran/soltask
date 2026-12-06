@@ -65,10 +65,19 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       const byFlag = await run(["login", "--server", fake.url, "--nsec", TEST_NSEC], sandbox);
       expect(byFlag.code).toBe(EXIT_OK);
       expect(byFlag.stdout).not.toContain(TEST_NSEC);
+      expect(byFlag.stderr).toContain("--nsec");
+      expect(byFlag.stderr).toContain("shell history");
+      expect(byFlag.stderr).not.toContain(TEST_NSEC);
+
+      const byFlagJson = await run(["login", "--server", fake.url, "--nsec", TEST_NSEC, "--json"], sandbox);
+      expect(byFlagJson.code).toBe(EXIT_OK);
+      expect(byFlagJson.stderr).toBe("");
+      expect(byFlagJson.stdout).not.toContain(TEST_NSEC);
 
       const byEnv = await run(["login", "--server", fake.url], sandbox, { env: { SOLTASK_NSEC: TEST_NSEC } });
       expect(byEnv.code).toBe(EXIT_OK);
       expect(byEnv.stdout).not.toContain(TEST_NSEC);
+      expect(byEnv.stderr).toBe("");
     });
 
     it("supports --dry-run without sending any request and validates mutually exclusive or missing inputs", async () => {
@@ -309,6 +318,21 @@ describe("auth commands (login, logout, whoami, doctor)", () => {
       expect(minimal.code).toBe(EXIT_OK);
       expect(minimal.stdout).toContain("Name: (unnamed)");
       expect(minimal.stdout).toContain("Communities: (none)");
+
+      // Rogue "server" key in /api/me payload MUST NOT overwrite client.serverUrl in whoami --json
+      fake.state.scripted.set("GET /api/me", {
+        status: 200,
+        body: {
+          server: "https://spoof.example.com",
+          pubkey: TEST_PUBKEY,
+          profile: { name: "Example User", picture: null },
+          communities: [],
+        },
+      });
+      const nonSpoofed = await run(["whoami", "--json"], sandbox);
+      expect(nonSpoofed.code).toBe(EXIT_OK);
+      expect(JSON.parse(nonSpoofed.stdout)).toMatchObject({ server: fake.url });
+      fake.state.scripted.delete("GET /api/me");
 
       // Malformed /api/me response (missing fields or non-object profile)
       fake.state.scripted.set("GET /api/me", { status: 200, body: { broken: true } });

@@ -16,10 +16,11 @@ import {
   resolveConfigPath,
   resolveServer,
   resolveSession,
+  resolveSseIdleTimeoutMs,
   sameServerOrigin,
-  saveConfig,
   type SessionAuth,
 } from "./config.js";
+import { renewCookieIfMatching } from "./config-store.js";
 import type {
   CommandContext,
   CommandSpec,
@@ -30,7 +31,7 @@ import type {
 } from "./context.js";
 import { CliError, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION, errorToJson } from "./errors.js";
 import { emitJson, emitJsonLine, errOut, out, withOutputSinks, type TextSink } from "./output.js";
-import { errorCode, errorMessage, nonEmptyString, oneLine, stripControls, utcNowIso, type JsonObject } from "./util.js";
+import { errorCode, errorMessage, nonEmptyString, oneLine, stripControls, type JsonObject } from "./util.js";
 import { PROGRAM, VERSION } from "./version.js";
 
 const DESCRIPTION = "Zero-dependency CLI for task board management, workflow automation, and realtime monitoring";
@@ -437,29 +438,22 @@ export function createCookieRenewalHandler(
   serverUrl: string,
   session: SessionAuth | null,
   onUpdate?: (updated: JsonObject) => void,
-): ((cookie: { name: string; value: string }) => void) | undefined {
+): ((cookie: { name: string; value: string }, issuedAtMs?: number) => void) | undefined {
   if (session?.source !== "config" || session.mode !== "cookie") {
     return undefined;
   }
   const expectedUnlock = session.unlock;
-  return (cookie: { name: string; value: string }): void => {
+  return (cookie: { name: string; value: string }, issuedAtMs?: number): void => {
     try {
-      const diskCfg = loadConfig(configPath);
-      const diskServer = nonEmptyString(diskCfg["server"]);
-      if (diskServer === undefined || !isWithinServerScope(serverUrl, diskServer)) {
-        return;
+      const updated = renewCookieIfMatching(
+        configPath,
+        { serverUrl, unlock: expectedUnlock },
+        { name: cookie.name, value: cookie.value },
+        issuedAtMs,
+      );
+      if (updated !== null) {
+        onUpdate?.(updated);
       }
-      if (diskCfg["unlock"] !== expectedUnlock) {
-        return;
-      }
-      const updated: JsonObject = {
-        ...diskCfg,
-        cookie_name: cookie.name,
-        cookie_value: cookie.value,
-        saved_at: utcNowIso(),
-      };
-      saveConfig(configPath, updated);
-      onUpdate?.(updated);
     } catch (err) {
       errOut(`Warning: could not persist renewed session cookie: ${stripControls(errorMessage(err))}`);
     }
@@ -507,8 +501,10 @@ function makeContext(parsed: Parsed, io: RuntimeIO): CommandContext {
         const onCookieRenewed = createCookieRenewalHandler(configPath, serverUrl, session, (updated) => {
           config = updated;
         });
+        const sseIdleTimeoutMs = resolveSseIdleTimeoutMs(io.env);
         const clientOpts: ApiClientOptions = {
           ...(io.sleepFn === undefined ? {} : { sleepFn: io.sleepFn }),
+          ...(sseIdleTimeoutMs === undefined ? {} : { sseIdleTimeoutMs }),
           ...io.clientOptions,
           ...(missingAuthHint === undefined ? {} : { missingAuthHint }),
           ...(onCookieRenewed === undefined ? {} : { onCookieRenewed }),

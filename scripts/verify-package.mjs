@@ -119,6 +119,20 @@ export function findManifestProblems(manifest) {
   return problems;
 }
 
+/** Problems with the unpacked `dist/index.js` entrypoint: missing or non-LF shebang. */
+export function findEntrypointProblems(content) {
+  const text = Buffer.isBuffer(content) ? content.toString("utf8") : String(content);
+  const firstNewline = text.indexOf("\n");
+  const firstLine = firstNewline === -1 ? text : text.slice(0, firstNewline);
+  if (firstLine.includes("\r")) {
+    return ["dist/index.js has a CRLF shebang line (must use LF: #!/usr/bin/env node\\n)"];
+  }
+  if (firstLine !== "#!/usr/bin/env node" || firstNewline === -1) {
+    return [`dist/index.js must start with an LF shebang (#!/usr/bin/env node\\n), found ${JSON.stringify(firstLine)}`];
+  }
+  return [];
+}
+
 /** Return a child environment for `npm` with inherited dry-run flags removed unless `--dry-run` is explicitly passed. */
 export function sanitizeNpmEnv(args = [], env = process.env) {
   const allowDryRun = args.some((arg) => arg === "--dry-run" || arg === "--dry-run=true");
@@ -135,9 +149,23 @@ export function sanitizeNpmEnv(args = [], env = process.env) {
   return clean;
 }
 
+/** Quotes an argument for `cmd.exe` when `shell: true` is required, escaping `%` outside quotes to block env expansion. */
+export function quoteWindowsArg(arg) {
+  if (!/[\s&()^|<>%]/.test(arg)) {
+    return arg;
+  }
+  if (!/[\s&()^|<>]/.test(arg)) {
+    return arg.replace(/%/g, "^%");
+  }
+  return arg
+    .split("%")
+    .map((part) => (part === "" ? "" : `"${part}"`))
+    .join("^%");
+}
+
 /** `npm` runs through its `.cmd` shim on Windows, which needs a shell: quote what the shell would otherwise split or run. */
 function npm(args, options = {}) {
-  const quoted = isWindows ? args.map((arg) => (/[\s&()^|<>]/.test(arg) ? `"${arg}"` : arg)) : args;
+  const quoted = isWindows ? args.map(quoteWindowsArg) : args;
   const env = sanitizeNpmEnv(args, { ...process.env, ...(options.env ?? {}) });
   return execFileSync(isWindows ? "npm.cmd" : "npm", quoted, { encoding: "utf8", shell: isWindows, ...options, env });
 }
@@ -180,8 +208,7 @@ export function resolveSmokeCommand(
   }
   const bin = join(projectDir, "node_modules", ".bin", isWin ? "soltask.cmd" : "soltask");
   if (isWin) {
-    const quote = (value) => (/[\s&()^|<>]/.test(value) ? `"${value}"` : value);
-    return { file: quote(bin), args: args.map(quote), shell: true };
+    return { file: quoteWindowsArg(bin), args: args.map(quoteWindowsArg), shell: true };
   }
   return { file: bin, args, shell: false };
 }
@@ -292,7 +319,9 @@ function main() {
       mkdirSync(unpacked);
       execFileSync(tarCommand(), ["-xzf", tarballPath, "-C", unpacked], { stdio: "ignore" });
       problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8"))));
-      if (!isWindows && (statSync(join(unpacked, "package", "dist", "index.js")).mode & 0o111) === 0) {
+      const entryPath = join(unpacked, "package", "dist", "index.js");
+      problems.push(...findEntrypointProblems(readFileSync(entryPath)));
+      if (!isWindows && (statSync(entryPath).mode & 0o111) === 0) {
         problems.push("dist/index.js is not executable in the tarball");
       }
     }

@@ -1,20 +1,15 @@
-import { resolve } from "node:path";
 import type { ApiClient } from "../client.js";
-import type { CommandContext, CommandSpec, InputStream, OptionSpec } from "../context.js";
+import type { CommandContext, CommandSpec, OptionSpec } from "../context.js";
 import {
-  HACKATHON_DRAFTER_HINT,
   PRIORITIES,
   TEMPLATES,
   composeActionPost,
   createNameResolver,
-  hackathonDrafters,
-  preflightNewTask,
   resolveAgent,
   splitDraftBody,
   type NameResolver,
 } from "../domain.js";
 import { CliError, EXIT_CONFLICT, EXIT_OK, EXIT_RUNTIME, EXIT_VALIDATION } from "../errors.js";
-import { readUtf8File } from "../fsutil.js";
 import { displayText, emitJson, errOut, out } from "../output.js";
 import type {
   AgentView,
@@ -25,13 +20,12 @@ import type {
   Priority,
   ReasonType,
   TaskDetailResponse,
-  TaskKindId,
   TaskListResponse,
   TaskReason,
   TemplateId,
   TemplateInfo,
 } from "../types.js";
-import { nonEmptyString, splitCsvList, type JsonObject } from "../util.js";
+import { isObject, nonEmptyString, splitCsvList, stripControls, type JsonObject } from "../util.js";
 import { PROGRAM } from "../version.js";
 import {
   applyCreatedTaskMeta,
@@ -41,19 +35,28 @@ import {
   type CreatedTaskResponse,
 } from "./create-helpers.js";
 import { fetchCommunities, resolveTaskDetail, resolveTaskTarget } from "./resolve-task.js";
+import {
+  CLI_TASK_KIND_CHOICES,
+  DRAFT_ID_RE,
+  HEX64,
+  MAX_BODY_CHARS,
+  MAX_DECIDE_REASON_CHARS,
+  MAX_MENTIONS,
+  MAX_MESSAGE_CHARS,
+  MAX_SHORT_REASON_CHARS,
+  validateLabels,
+  validateTaskTextLimits,
+  type CliTaskKind,
+} from "./shared/constants.js";
+import {
+  readOptionalText,
+  readRawTextSource,
+  readRequiredText,
+  requireTaskRef,
+  validateHex64,
+} from "./shared/inputs.js";
+import { runTaskPreflight } from "./shared/preflight-runner.js";
 
-const MAX_TITLE_CHARS = 200;
-const MAX_BODY_CHARS = 60_000;
-const MAX_MESSAGE_CHARS = 65_536;
-const MAX_DECIDE_REASON_CHARS = 65_000;
-const MAX_SHORT_REASON_CHARS = 2_000;
-const MAX_LABELS = 10;
-const MAX_LABEL_CHARS = 40;
-const MAX_MENTIONS = 50;
-
-const HEX64 = /^[0-9a-f]{64}$/i;
-const DRAFT_ID_RE = /^[\w-]{16}$/;
-const TASK_KIND_CHOICES: readonly TaskKindId[] = ["brainstorm", "canon", "hackathons", "implementation", "bug", "ask"];
 const DECISION_CHOICES = ["accepted", "rejected", "done"] as const;
 type DecisionKind = (typeof DECISION_CHOICES)[number];
 
@@ -65,22 +68,6 @@ interface Directory {
   agents: AgentView[];
   people: PersonView[];
   names: NameResolver;
-}
-
-function validateHex64(flagName: string, raw: string): string {
-  const trimmed = raw.trim();
-  if (!HEX64.test(trimmed)) {
-    throw new CliError(`--${flagName} must be a 64-character hex ID.`, { exitCode: EXIT_VALIDATION });
-  }
-  return trimmed.toLowerCase();
-}
-
-function requireTaskRef(ctx: CommandContext): string {
-  const ref = (ctx.positionals[0] ?? "").trim();
-  if (ref === "") {
-    throw new CliError("Task reference cannot be empty.", { exitCode: EXIT_VALIDATION });
-  }
-  return ref;
 }
 
 function formatUtcTime(epochSeconds: number): string {
@@ -97,94 +84,13 @@ function syntheticReason(type: ReasonType, by: string): TaskReason {
   };
 }
 
-async function readStdinText(stream: InputStream, maxBytes: number, label: string): Promise<string> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
-    total += buf.byteLength;
-    if (total > maxBytes) {
-      throw new CliError(`Stdin ${label} exceeds the ${maxBytes}-byte limit.`, { exitCode: EXIT_VALIDATION });
-    }
-    chunks.push(buf);
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)).replace(/\r\n?/g, "\n");
-  } catch {
-    throw new CliError(`Stdin ${label} is not valid UTF-8.`, { exitCode: EXIT_VALIDATION });
-  }
-}
-
-interface RawTextInput {
-  source: "flag" | "file" | "stdin" | null;
-  raw: string | undefined;
-}
-
-async function readRawTextSource(ctx: CommandContext, base: string, maxBytes: number): Promise<RawTextInput> {
-  const inline = ctx.opt(base);
-  const filePath = ctx.opt(`${base}-file`);
-  const fromStdin = ctx.flag(`${base}-stdin`);
-  const count = (inline !== undefined ? 1 : 0) + (filePath !== undefined ? 1 : 0) + (fromStdin ? 1 : 0);
-  if (count > 1) {
-    throw new CliError(`Pass only one of --${base}, --${base}-file, or --${base}-stdin.`, { exitCode: EXIT_VALIDATION });
-  }
-  if (inline !== undefined) {
-    return { source: "flag", raw: inline.replace(/\r\n?/g, "\n") };
-  }
-  if (filePath !== undefined) {
-    if (filePath.trim() === "") {
-      throw new CliError(`--${base}-file requires a file path.`, { exitCode: EXIT_VALIDATION });
-    }
-    return { source: "file", raw: readUtf8File(resolve(ctx.io.cwd, filePath), maxBytes) };
-  }
-  if (fromStdin) {
-    return { source: "stdin", raw: await readStdinText(ctx.io.stdin, maxBytes, base) };
-  }
-  return { source: null, raw: undefined };
-}
-
-async function readRequiredText(ctx: CommandContext, base: string, maxChars: number): Promise<string> {
-  const { raw } = await readRawTextSource(ctx, base, maxChars * 4);
-  if (raw === undefined) {
-    throw new CliError(`Provide text via --${base}, --${base}-file PATH, or --${base}-stdin.`, { exitCode: EXIT_VALIDATION });
-  }
-  const trimmed = raw.trim();
-  if (trimmed === "") {
-    throw new CliError(`--${base} cannot be empty.`, { exitCode: EXIT_VALIDATION });
-  }
-  if (trimmed.length > maxChars) {
-    throw new CliError(`--${base} must be at most ${maxChars.toLocaleString("en-US")} characters.`, { exitCode: EXIT_VALIDATION });
-  }
-  return trimmed;
-}
-
-async function readOptionalText(
-  ctx: CommandContext,
-  base: string,
-  maxChars: number,
-  options: { allowEmpty?: boolean } = {},
-): Promise<string | undefined> {
-  const { source, raw } = await readRawTextSource(ctx, base, maxChars * 4);
-  if (raw === undefined || source === null) {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  if (trimmed === "") {
-    if (options.allowEmpty === false) {
-      throw new CliError(`--${base} cannot be empty.`, { exitCode: EXIT_VALIDATION });
-    }
-    return undefined;
-  }
-  if (trimmed.length > maxChars) {
-    throw new CliError(`--${base} must be at most ${maxChars.toLocaleString("en-US")} characters.`, { exitCode: EXIT_VALIDATION });
-  }
-  return trimmed;
-}
-
 async function resolveCreateCommunity(ctx: CommandContext): Promise<CommunityView> {
   const requested = ctx.community();
   const communities = await fetchCommunities(ctx, requested === undefined ? undefined : [requested]);
+  return selectCommunityView(communities, requested);
+}
 
+function selectCommunityView(communities: readonly CommunityView[], requested: string | undefined): CommunityView {
   if (requested !== undefined) {
     const match = communities.find((c) => c.id === requested);
     if (match === undefined) {
@@ -308,7 +214,17 @@ function resolveTargetReason(
   if (task.state.reason?.type === expected) {
     return task.state.reason;
   }
-  throw new CliError(missingMessage, { exitCode: EXIT_CONFLICT });
+  const actualReason = task.state.reason?.type;
+  throw new CliError(missingMessage, {
+    exitCode: EXIT_CONFLICT,
+    payload: {
+      ok: false,
+      error: "wrong_task_reason",
+      message: missingMessage,
+      expected_reason: expected,
+      ...(actualReason === undefined ? {} : { actual_reason: actualReason }),
+    },
+  });
 }
 
 function resolveCardId(ctx: CommandContext, task: TaskDetailResponse["task"], force: boolean): string {
@@ -339,7 +255,11 @@ function resolveCardId(ctx: CommandContext, task: TaskDetailResponse["task"], fo
   if (openCard !== undefined && openCard !== "") {
     return openCard;
   }
-  throw new CliError(`Task ${task.key} has no open approval card.`, { exitCode: EXIT_CONFLICT });
+  const message = `Task ${task.key} has no open approval card.`;
+  throw new CliError(message, {
+    exitCode: EXIT_CONFLICT,
+    payload: { ok: false, error: "no_open_card", message, key: task.key },
+  });
 }
 
 async function resolveMyPubkey(ctx: CommandContext, client: ApiClient): Promise<string> {
@@ -388,7 +308,7 @@ async function checkApprovalEligibility(
   const message = `You are not an eligible approver for task ${task.key}.${waitingClause} Pass --force to override.`;
   throw new CliError(message, {
     exitCode: EXIT_CONFLICT,
-    payload: { ok: false, error: "not_eligible_approver", message, waiting_on: waitingOn },
+    payload: { ok: false, error: "not_for_me", message, waiting_on: waitingOn },
   });
 }
 
@@ -411,14 +331,7 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
     body = (bodySource.raw ?? "").trim();
   }
 
-  if (title.length > MAX_TITLE_CHARS) {
-    throw new CliError(`Task title must be at most ${MAX_TITLE_CHARS} characters.`, { exitCode: EXIT_VALIDATION });
-  }
-  if (body.length > MAX_BODY_CHARS) {
-    throw new CliError(`Task body must be at most ${MAX_BODY_CHARS.toLocaleString("en-US")} characters.`, {
-      exitCode: EXIT_VALIDATION,
-    });
-  }
+  validateTaskTextLimits(title, body);
 
   const draftId = ctx.opt("draft-id");
   if (draftId !== undefined && !DRAFT_ID_RE.test(draftId)) {
@@ -426,17 +339,9 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
   }
 
   const labels = splitCsvList([...ctx.optList("labels"), ...ctx.optList("label")]);
-  if (labels.length > MAX_LABELS) {
-    throw new CliError(`At most ${MAX_LABELS} labels are allowed (got ${labels.length}).`, { exitCode: EXIT_VALIDATION });
-  }
-  const tooLongLabel = labels.find((label) => label.length > MAX_LABEL_CHARS);
-  if (tooLongLabel !== undefined) {
-    throw new CliError(`Each label must be at most ${MAX_LABEL_CHARS} characters ('${tooLongLabel}').`, {
-      exitCode: EXIT_VALIDATION,
-    });
-  }
+  validateLabels(labels);
 
-  const kind = ctx.opt("kind") as TaskKindId | undefined;
+  const rawKind = ctx.opt("kind") as CliTaskKind | undefined;
   const channelOpt = ctx.opt("channel");
   const entryOpt = ctx.opt("entry");
   const priorityOpt = ctx.opt("priority") as Priority | undefined;
@@ -445,59 +350,52 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
   const force = ctx.flag("force");
 
   const client = ctx.client();
-  const communityView = await resolveCreateCommunity(ctx);
-  const [agents, tasksRes] = await Promise.all([
-    loadAgents(client, communityView.id),
-    client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: communityView.id } }),
-  ]);
+  const configuredCommunity = ctx.community();
+  let communityView: CommunityView;
+  let agents: AgentView[];
+  let tasksRes: { body: TaskListResponse };
 
-  const preflight = preflightNewTask({
+  if (configuredCommunity !== undefined && !ctx.global.waitLive) {
+    // Wave 1 parallelization: communities + agents + tasks all in parallel when community is known;
+    // settle first so an unknown -c reports "Community not found: <id>" before agents/tasks 404s.
+    const [communitiesSettled, agentsSettled, tasksSettled] = await Promise.allSettled([
+      client.communities(),
+      loadAgents(client, configuredCommunity),
+      client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: configuredCommunity } }),
+    ]);
+    if (communitiesSettled.status === "rejected") {
+      throw communitiesSettled.reason;
+    }
+    communityView = selectCommunityView(communitiesSettled.value, configuredCommunity);
+    if (agentsSettled.status === "rejected") {
+      throw agentsSettled.reason;
+    }
+    if (tasksSettled.status === "rejected") {
+      throw tasksSettled.reason;
+    }
+    agents = agentsSettled.value;
+    tasksRes = tasksSettled.value;
+  } else {
+    communityView = await resolveCreateCommunity(ctx);
+    [agents, tasksRes] = await Promise.all([
+      loadAgents(client, communityView.id),
+      client.request<TaskListResponse>("GET", "/api/tasks", { query: { community: communityView.id } }),
+    ]);
+  }
+
+  const { preflight, wireKind, blockers, warnings, ready } = runTaskPreflight({
     community: communityView.id,
     title,
     body,
-    ...(kind === undefined ? {} : { kind }),
+    ...(rawKind === undefined ? {} : { rawKind }),
     ...(channelOpt === undefined ? {} : { channel: channelOpt }),
     ...(entryOpt === undefined ? {} : { entry: entryOpt }),
     channels: communityView.channels,
     agents,
     tasks: tasksRes.body.tasks,
+    force,
   });
 
-  const blockers = [...preflight.blockers];
-  const warnings = [...preflight.warnings];
-
-  if (force && preflight.channel !== null && preflight.entry !== null) {
-    const entryAgent = agents.find((a) => a.id === preflight.entry?.id);
-    if (entryAgent?.presence === "offline") {
-      const offlineBlocker = `${entryAgent.name} is down. Send it once the agent is back.`;
-      const index = blockers.indexOf(offlineBlocker);
-      if (index !== -1) {
-        blockers.splice(index, 1);
-        warnings.push(`${offlineBlocker} (bypassed with --force)`);
-        if (preflight.template?.id === "hackathons" && kind !== "implementation") {
-          const message = body !== "" ? `${title}\n\n${body}` : title;
-          const [drafter, second] = hackathonDrafters(message);
-          if (drafter === undefined || second !== undefined) {
-            blockers.push(HACKATHON_DRAFTER_HINT);
-          } else {
-            const drafterAgent = agents.find((a) => a.id === drafter && a.pubkey !== null);
-            if (!Object.hasOwn(preflight.channel.people, drafter) || drafterAgent === undefined) {
-              blockers.push("The named drafter is unavailable in #hackathons.");
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (preflight.entry !== null) {
-    assertEventContentBytes(preflight.previewText, "Composed task message");
-  } else {
-    const rawMsg = body !== "" ? `${title}\n\n${body}` : title;
-    assertEventContentBytes(rawMsg, "Task content");
-  }
-
-  const ready = blockers.length === 0 && preflight.channel !== null && preflight.entry !== null;
   const payload: JsonObject | null =
     preflight.channel !== null && preflight.entry !== null
       ? {
@@ -506,7 +404,7 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
           entry: preflight.entry.id,
           title,
           body,
-          ...(kind === undefined ? {} : { kind }),
+          ...(wireKind === undefined ? {} : { kind: wireKind }),
           ...(draftId === undefined ? {} : { draftId }),
         }
       : null;
@@ -539,7 +437,7 @@ export async function cmdCreate(ctx: CommandContext): Promise<number> {
       const targetChannel = preflight.channel === null ? "" : ` #${displayText(preflight.channel.slug)}`;
       const targetEntry = preflight.entry === null ? "" : ` -> @${displayText(preflight.entry.name)}`;
       out(`Dry run: create task in ${displayText(communityView.id)}${targetChannel}${targetEntry}`);
-      out(`Preview: ${displayText(preflight.previewText)}`);
+      out(`Preview: ${stripControls(preflight.previewText)}`);
       if (meta !== null) {
         out(
           `Meta: priority=${displayText(effectivePriority)}, labels=${labels.length > 0 ? labels.map(displayText).join(", ") : "(none)"}`,
@@ -613,6 +511,7 @@ export async function cmdReply(ctx: CommandContext): Promise<number> {
   const parent = parentOpt === undefined ? undefined : validateHex64("parent", parentOpt);
   const mentionSelectors = splitCsvList(ctx.optList("mention"));
   const asAnswer = ctx.flag("answer");
+  const force = ctx.flag("force");
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
@@ -626,7 +525,24 @@ export async function cmdReply(ctx: CommandContext): Promise<number> {
   if (asAnswer) {
     const reason = task.state.reason;
     if (reason === null) {
-      throw new CliError(`Task ${task.key} has no open reason to answer.`, { exitCode: EXIT_CONFLICT });
+      const message = `Task ${task.key} has no open reason to answer.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: { ok: false, error: "wrong_task_reason", message, expected_reason: "answer" },
+      });
+    }
+    if (reason.type !== "answer" && !force) {
+      const message = `Task ${task.key} is waiting on '${reason.type}', not 'answer'. Pass --force to override.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: {
+          ok: false,
+          error: "wrong_task_reason",
+          message,
+          expected_reason: "answer",
+          actual_reason: reason.type,
+        },
+      });
     }
     const { agents, names } = await loadDirectory(client, task.community);
     const composed = composeActionPost("reply", task, reason, names, text);
@@ -654,6 +570,10 @@ export async function cmdReply(ctx: CommandContext): Promise<number> {
       emitJson({ ok: true, dry_run: true, action: "reply", key: task.key, root: task.root, community: task.community, payload });
     } else {
       out(`Dry run: would post reply to ${displayText(task.key)} (${displayText(task.community)}).`);
+      out(`Text: ${stripControls(finalText)}`);
+      if (mentions.length > 0) {
+        out(`Mentions: ${mentions.map(displayText).join(", ")}`);
+      }
     }
     return EXIT_OK;
   }
@@ -706,6 +626,10 @@ export async function cmdAnswer(ctx: CommandContext): Promise<number> {
       emitJson({ ok: true, dry_run: true, action: "answer", key: task.key, root: task.root, community: task.community, payload });
     } else {
       out(`Dry run: would answer ${displayText(task.key)} -> @${displayText(agentName)}.`);
+      out(`Text: ${stripControls(composed.text)}`);
+      if (composed.mentions.length > 0) {
+        out(`Mentions: ${composed.mentions.map(displayText).join(", ")}`);
+      }
     }
     return EXIT_OK;
   }
@@ -926,12 +850,20 @@ export async function cmdDecide(ctx: CommandContext): Promise<number> {
   }
   const decision = rawDecision as DecisionKind;
   const reason = await readRequiredText(ctx, "reason", MAX_DECIDE_REASON_CHARS);
+  const force = ctx.flag("force");
 
-  const { client, detail } = await loadTaskDetail(ctx, ref);
-  const task = detail.task;
-  const { names } = await loadDirectory(client, task.community);
-  const targetReason = task.state.reason ?? syntheticReason("decide", "person");
-  const composed = composeActionPost(decision, task, targetReason, names, reason);
+  const client = ctx.client();
+  const { task } = await resolveTaskTarget(ctx, ref);
+  if ((task.col === "done" || task.col === "canceled") && !force) {
+    const message = `Task ${task.key} is already ${task.col}. Pass --force to override.`;
+    throw new CliError(message, {
+      exitCode: EXIT_CONFLICT,
+      payload: { ok: false, error: "task_already_closed", message, key: task.key, col: task.col },
+    });
+  }
+  const emptyNames = createNameResolver([], [], task.community);
+  const targetReason = task.reason ?? syntheticReason("decide", "person");
+  const composed = composeActionPost(decision, task, targetReason, emptyNames, reason);
   checkComposedMessage(composed.text, composed.unavailable);
   const payload = { text: composed.text, mentions: [] as string[] };
 
@@ -984,6 +916,13 @@ export async function cmdNudge(ctx: CommandContext): Promise<number> {
 
   const { client, detail } = await loadTaskDetail(ctx, ref);
   const task = detail.task;
+  if ((task.col === "done" || task.col === "canceled") && !(force && toOpt !== undefined)) {
+    const message = `Task ${task.key} is already ${task.col}. Pass --to <AGENT> --force to override.`;
+    throw new CliError(message, {
+      exitCode: EXIT_CONFLICT,
+      payload: { ok: false, error: "task_already_closed", message, key: task.key, col: task.col },
+    });
+  }
   const { agents, names } = await loadDirectory(client, task.community);
 
   let targetReason: TaskReason;
@@ -998,15 +937,25 @@ export async function cmdNudge(ctx: CommandContext): Promise<number> {
       : undefined;
     const stallNudge = templateInfo?.stall?.nudge;
     if (stallNudge === undefined) {
-      throw new CliError(
-        `Task ${task.key} has no open nudge reason and template '${task.template}' has no stall nudge agent; pass --to <AGENT>.`,
-        { exitCode: EXIT_CONFLICT },
-      );
+      const message = `Task ${task.key} has no open nudge reason and template '${task.template}' has no stall nudge agent; pass --to <AGENT>.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: { ok: false, error: "wrong_task_reason", message, expected_reason: "nudge" },
+      });
     }
     targetReason = syntheticReason("nudge", stallNudge);
   } else {
-    throw new CliError(`Task ${task.key} has no open nudge reason; pass --to <AGENT> or --force.`, {
+    const message = `Task ${task.key} has no open nudge reason; pass --to <AGENT> or --force.`;
+    const actualReason = task.state.reason?.type;
+    throw new CliError(message, {
       exitCode: EXIT_CONFLICT,
+      payload: {
+        ok: false,
+        error: "wrong_task_reason",
+        message,
+        expected_reason: "nudge",
+        ...(actualReason === undefined ? {} : { actual_reason: actualReason }),
+      },
     });
   }
 
@@ -1055,11 +1004,22 @@ export async function cmdRetry(ctx: CommandContext): Promise<number> {
   const { agents, names } = await loadDirectory(client, task.community);
 
   const openReason = task.state.reason;
-  if (openReason?.type === "retry" && openReason.until !== undefined && openReason.until > Math.floor(Date.now() / 1000) && !force) {
-    throw new CliError(
-      `Task ${task.key} is quota-locked until ${formatUtcTime(openReason.until)}. Pass --force to override.`,
-      { exitCode: EXIT_CONFLICT },
-    );
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (openReason?.type === "retry" && openReason.until !== undefined && openReason.until > nowSeconds && !force) {
+    const waitSeconds = Math.max(1, openReason.until - nowSeconds);
+    const message = `Task ${task.key} is quota-locked until ${formatUtcTime(openReason.until)}. Pass --force to override.`;
+    throw new CliError(message, {
+      exitCode: EXIT_CONFLICT,
+      retryAfter: waitSeconds,
+      payload: {
+        ok: false,
+        error: "quota_locked",
+        message,
+        key: task.key,
+        until: openReason.until,
+        retry_after: waitSeconds,
+      },
+    });
   }
 
   const targetReason = resolveTargetReason(
@@ -1219,6 +1179,13 @@ export async function cmdResolve(ctx: CommandContext): Promise<number> {
         payload: { ok: false, error: "task_already_closed", message, key: task.key, col: task.col },
       });
     }
+    if (task.root.trim() === "") {
+      const message = `Task ${task.key} has no root event to resolve.`;
+      throw new CliError(message, {
+        exitCode: EXIT_CONFLICT,
+        payload: { ok: false, error: "no_resolve_target", message, key: task.key },
+      });
+    }
     eventId = task.root;
   }
 
@@ -1254,21 +1221,71 @@ export async function cmdResolve(ctx: CommandContext): Promise<number> {
   return EXIT_OK;
 }
 
+function cancelAuthorizationWarnings(
+  ctx: CommandContext,
+  client: ApiClient,
+  task: { community: string; channel: string; requester: string | null; template: string },
+  communities: readonly CommunityView[] | undefined,
+): string[] {
+  if (client.session?.source !== "config") {
+    return [];
+  }
+  const cfg = ctx.config();
+  const viewerPubkey = nonEmptyString(cfg["pubkey"])?.toLowerCase();
+  const rawCommunities = cfg["communities"];
+  let savedRole: string | undefined;
+  if (Array.isArray(rawCommunities)) {
+    for (const item of rawCommunities) {
+      if (isObject(item) && nonEmptyString(item["id"]) === task.community) {
+        savedRole = nonEmptyString(item["role"])?.toLowerCase();
+        break;
+      }
+    }
+  }
+  const channel = communities
+    ?.find((c) => c.id === task.community)
+    ?.channels.find((ch) => ch.id === task.channel);
+  const channelRole = nonEmptyString(channel?.myRole)?.toLowerCase();
+
+  if (savedRole === undefined && channelRole === undefined) {
+    return [];
+  }
+  const isOwner = savedRole === "owner";
+  const isRequester =
+    viewerPubkey !== undefined && task.requester !== null && task.requester.toLowerCase() === viewerPubkey;
+  const isMonitoringAdmin =
+    (task.template === "remediation" || task.template === "incident") &&
+    (channelRole === "admin" || channelRole === "owner");
+
+  if (isOwner || isRequester || isMonitoringAdmin) {
+    return [];
+  }
+  return [
+    "You are not the task requester or a community owner; the server may reject this cancellation.",
+  ];
+}
+
 /** `cancel`: cancels an open task immediately without interactive confirmation. */
 export async function cmdCancel(ctx: CommandContext): Promise<number> {
   const { global: g } = ctx;
   const ref = requireTaskRef(ctx);
   const reason = await readOptionalText(ctx, "reason", MAX_SHORT_REASON_CHARS);
 
-  const { client, detail } = await loadTaskDetail(ctx, ref);
-  const task = detail.task;
+  const client = ctx.client();
+  const resolved = await resolveTaskTarget(ctx, ref, { includeCommunities: g.dryRun });
+  const task = resolved.task;
   if (task.col === "done" || task.col === "canceled") {
-    throw new CliError(`Task ${task.key} is already ${task.col}.`, { exitCode: EXIT_CONFLICT });
+    const message = `Task ${task.key} is already ${task.col}.`;
+    throw new CliError(message, {
+      exitCode: EXIT_CONFLICT,
+      payload: { ok: false, error: "task_already_closed", message, key: task.key, col: task.col },
+    });
   }
 
   const payload: JsonObject = reason === undefined ? {} : { reason };
 
   if (g.dryRun) {
+    const warnings = cancelAuthorizationWarnings(ctx, client, task, resolved.communities);
     if (g.json) {
       emitJson({
         ok: true,
@@ -1279,8 +1296,12 @@ export async function cmdCancel(ctx: CommandContext): Promise<number> {
         community: task.community,
         ...(reason === undefined ? {} : { reason }),
         payload,
+        ...(warnings.length > 0 ? { warnings } : {}),
       });
     } else {
+      for (const warning of warnings) {
+        errOut(`Warning: ${displayText(warning)}`);
+      }
       out(`Dry run: would cancel ${displayText(task.key)}${reason === undefined ? "" : ` (${displayText(reason)})`}.`);
     }
     return EXIT_OK;
@@ -1317,10 +1338,11 @@ const SHORT_REASON_OPTIONS: Readonly<Record<string, OptionSpec>> = {
   "reason-stdin": { type: "boolean", description: "Read reason text from stdin" },
 };
 
-const DECIDE_REASON_OPTIONS: Readonly<Record<string, OptionSpec>> = {
+const DECIDE_OPTIONS: Readonly<Record<string, OptionSpec>> = {
   reason: { type: "string", placeholder: "TEXT", description: "Decision reason (at most 65,000 characters)" },
   "reason-file": { type: "string", placeholder: "PATH", description: "Read decision reason from a UTF-8 file" },
   "reason-stdin": { type: "boolean", description: "Read decision reason from stdin" },
+  force: { type: "boolean", description: "Allow recording a decision on a task that is already done or canceled" },
 };
 
 const CREATE_OPTIONS: Readonly<Record<string, OptionSpec>> = {
@@ -1335,7 +1357,7 @@ const CREATE_OPTIONS: Readonly<Record<string, OptionSpec>> = {
     type: "boolean",
     description: "Read task body (or title + body when --title is omitted) from stdin",
   },
-  kind: { type: "string", placeholder: "K", choices: TASK_KIND_CHOICES, description: "Task workflow kind" },
+  kind: { type: "string", placeholder: "K", choices: CLI_TASK_KIND_CHOICES, description: "Task workflow kind" },
   channel: { type: "string", placeholder: "C", description: "Target channel slug or ID" },
   entry: { type: "string", placeholder: "A", description: "Entry agent ID or display name" },
   priority: { type: "string", placeholder: "P", choices: PRIORITIES, description: "Initial task priority" },
@@ -1354,7 +1376,8 @@ const REPLY_OPTIONS: Readonly<Record<string, OptionSpec>> = {
     description: "Agent selector or 64-hex pubkey to mention (repeatable or CSV, max 50)",
   },
   parent: { type: "string", placeholder: "EVENT_ID", description: "Optional 64-hex parent event ID" },
-  answer: { type: "boolean", description: "Format as an @Agent answer using the task's open reason" },
+  answer: { type: "boolean", description: "Format as an @Agent answer using the task's open answer reason" },
+  force: { type: "boolean", description: "Allow --answer when the task's open reason is not 'answer'" },
 };
 
 const ANSWER_OPTIONS: Readonly<Record<string, OptionSpec>> = {
@@ -1413,7 +1436,7 @@ export const actionCommands: readonly CommandSpec[] = [
   {
     name: "reply",
     summary: "Post a message to a task thread",
-    usage: "reply <TASK_REF> (--text TEXT | --text-file PATH | --text-stdin) [--mention AGENT]... [--parent EVENT_ID] [--answer]",
+    usage: "reply <TASK_REF> (--text TEXT | --text-file PATH | --text-stdin) [--mention AGENT]... [--parent EVENT_ID] [--answer] [--force]",
     options: REPLY_OPTIONS,
     positionals: { min: 1, max: 1 },
     handler: cmdReply,
@@ -1453,8 +1476,8 @@ export const actionCommands: readonly CommandSpec[] = [
   {
     name: "decide",
     summary: "Record an accepted, rejected, or done proposal decision",
-    usage: "decide <TASK_REF> <accepted|rejected|done> (--reason TEXT | --reason-file PATH | --reason-stdin)",
-    options: DECIDE_REASON_OPTIONS,
+    usage: "decide <TASK_REF> <accepted|rejected|done> (--reason TEXT | --reason-file PATH | --reason-stdin) [--force]",
+    options: DECIDE_OPTIONS,
     positionals: { min: 2, max: 2 },
     handler: cmdDecide,
   },

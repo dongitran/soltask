@@ -313,4 +313,43 @@ describe("config command (show, set, unset)", () => {
       community: "team",
     });
   });
+
+  it("warns offline when config set community does not match saved communities without making any HTTP calls", async () => {
+    await signIn(fake, sandbox);
+    fake.requests.length = 0;
+
+    // Known community -> no warning
+    const known = await run(["config", "set", "community", "team", "--json"], sandbox);
+    expect(known.code).toBe(EXIT_OK);
+    expect(JSON.parse(known.stdout)).not.toHaveProperty("warning");
+    expect(fake.requests).toHaveLength(0);
+
+    // Unknown community in human mode -> stderr warning, still exits 0, zero network calls
+    const unknownText = await run(["config", "set", "community", "ghost"], sandbox);
+    expect(unknownText.code).toBe(EXIT_OK);
+    expect(unknownText.stderr).toContain("ghost");
+    expect(unknownText.stderr).toContain("team");
+    expect(fake.requests).toHaveLength(0);
+
+    // Unknown community in JSON mode (live + dry-run) -> includes warning and known_communities
+    const unknownJson = await run(["config", "set", "community", "phantom", "--json"], sandbox);
+    expect(unknownJson.code).toBe(EXIT_OK);
+    expect(JSON.parse(unknownJson.stdout)).toMatchObject({
+      ok: true,
+      key: "community",
+      value: "phantom",
+      warning: expect.stringContaining("phantom"),
+      known_communities: ["team", "ops"],
+    });
+    expect(fake.requests).toHaveLength(0);
+
+    const unknownDry = await run(["config", "set", "community", "phantom", "--dry-run", "--json"], sandbox);
+    expect(unknownDry.code).toBe(EXIT_OK);
+    expect(JSON.parse(unknownDry.stdout)).toMatchObject({
+      ok: true,
+      dry_run: true,
+      warning: expect.stringContaining("phantom"),
+      known_communities: ["team", "ops"],
+    });
+  });
 });

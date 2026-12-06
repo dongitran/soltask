@@ -35,17 +35,22 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Check neutrality on fork pull requests
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+      - name: Check neutrality on forks, fork PRs, and Dependabot PRs
+        if: >-
+          github.repository != 'dongitran/soltask' ||
+          (github.event_name == 'pull_request' &&
+            (github.event.pull_request.head.repo.full_name != github.repository ||
+              github.actor == 'dependabot[bot]' ||
+              github.event.pull_request.user.login == 'dependabot[bot]'))
         run: npm run neutrality -- --structural-only --history
 
       - name: Check neutrality
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: >-
+          github.repository == 'dongitran/soltask' &&
+          (github.event_name != 'pull_request' ||
+            (github.event.pull_request.head.repo.full_name == github.repository &&
+              github.actor != 'dependabot[bot]' &&
+              github.event.pull_request.user.login != 'dependabot[bot]'))
         env:
           NEUTRALITY_DENYLIST: ${{ secrets.NEUTRALITY_DENYLIST }}
-        run: |
-          if [[ -n "$NEUTRALITY_DENYLIST" ]]; then
-            npm run neutrality -- --history
-          else
-            npm run neutrality -- --structural-only --history
-          fi
+        run: npm run neutrality -- --history

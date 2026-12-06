@@ -8,18 +8,6 @@ export function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function asObject(value: unknown): JsonObject {
-  return isObject(value) ? value : {};
-}
-
-export function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? (value as unknown[]) : [];
-}
-
-export function asString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
 /** A trimmed, non-empty string, or undefined. */
 export function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") {
@@ -27,11 +15,6 @@ export function nonEmptyString(value: unknown): string | undefined {
   }
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
-}
-
-/** Every string element of an array, in order; anything else is dropped. */
-export function stringList(value: unknown): string[] {
-  return asArray(value).filter((item): item is string => typeof item === "string");
 }
 
 /** Display text for a table cell or a summary line: null and undefined show as a dash. */
@@ -76,8 +59,6 @@ const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 // eslint-disable-next-line no-control-regex -- matching control characters is the whole point
 const CONTROL_STRIP = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-// eslint-disable-next-line no-control-regex -- matching control characters is the whole point
-const CONTROL_KEEP_LAYOUT_TEST = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 
 /** One line of safe text: Unicode Bidi controls are stripped and every C0/DEL/C1 control becomes a space. */
 export function oneLine(value: string): string {
@@ -87,11 +68,6 @@ export function oneLine(value: string): string {
 /** Multi-line text with CRLF normalized to LF and all dangerous control/CR/Bidi characters removed (tabs and LF stay). */
 export function stripControls(value: string): string {
   return value.replace(/\r\n/g, "\n").replace(CONTROL_STRIP, "");
-}
-
-/** True when `value` contains any control character other than tab, LF or CR. */
-export function hasDisallowedControls(value: string): boolean {
-  return CONTROL_KEEP_LAYOUT_TEST.test(value);
 }
 
 const SAFE_SHELL_ARG_RE = /^[A-Za-z0-9_.:/@+,-]+$/;

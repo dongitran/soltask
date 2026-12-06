@@ -12,32 +12,26 @@ import {
 } from "../src/errors.js";
 import {
   displayText,
+  displayWidth,
   emitJson,
   emitJsonLine,
   errOut,
   formatTable,
   formatTimestamp,
   out,
-  outRaw,
-  stdoutIsTty,
   withOutputSinks,
 } from "../src/output.js";
 import {
-  asArray,
-  asObject,
-  asString,
   cellText,
   errorCode,
   errorMessage,
   formatRelativeAge,
-  hasDisallowedControls,
   isObject,
   nonEmptyString,
   oneLine,
   parsePositiveInt,
   shellQuoteArg,
   splitCsvList,
-  stringList,
   stripControls,
   truncate,
   utcNowIso,
@@ -93,14 +87,9 @@ describe("util", () => {
     expect(isObject({ a: 1 })).toBe(true);
     expect(isObject([1])).toBe(false);
     expect(isObject(null)).toBe(false);
-    expect(asObject("x")).toEqual({});
-    expect(asArray("x")).toEqual([]);
-    expect(asString(1)).toBeUndefined();
-    expect(asString("ok")).toBe("ok");
     expect(nonEmptyString("  hi  ")).toBe("hi");
     expect(nonEmptyString("   ")).toBeUndefined();
     expect(nonEmptyString(42)).toBeUndefined();
-    expect(stringList(["a", 1, "b"])).toEqual(["a", "b"]);
     expect(cellText(null)).toBe("-");
     expect(cellText(undefined, "n/a")).toBe("n/a");
     expect(cellText(12)).toBe("12");
@@ -119,8 +108,6 @@ describe("util", () => {
     expect(shellQuoteArg("")).toBe("''");
     expect(stripControls("ok\n\t\x1b[31m")).toBe("ok\n\t[31m");
     expect(stripControls("line1\r\nline2\rspoof\u061c\u200e\u200f\u202a\u202e\u2066\u2069!")).toBe("line1\nline2spoof!");
-    expect(hasDisallowedControls("ok\n\t")).toBe(false);
-    expect(hasDisallowedControls("bad\x07")).toBe(true);
     expect(truncate("abcdef", 4)).toBe("abc\u2026");
     expect(truncate("abc", 4)).toBe("abc");
     expect(errorCode({ code: "ENOENT" })).toBe("ENOENT");
@@ -157,21 +144,28 @@ describe("output", () => {
         stderr: { write: (c) => stderrBuf.push(c) },
       },
       () => {
-        expect(stdoutIsTty()).toBe(true);
         out("hello");
         errOut("warn");
-        outRaw("clean\x07!");
         emitJson({ a: 1 });
         emitJsonLine({ b: 2 });
       },
     );
-    expect(stdoutBuf).toEqual(["hello\n", "clean!", '{\n  "a": 1\n}\n', '{"b":2}\n']);
+    expect(stdoutBuf).toEqual(["hello\n", '{\n  "a": 1\n}\n', '{"b":2}\n']);
     expect(stderrBuf).toEqual(["warn\n"]);
 
     expect(displayText("a\nb")).toBe("a b");
     expect(formatTable(["COL1", "COL2"], [["a", "b"], ["longer", 42]])).toBe(
       ["COL1    COL2", "------  ----", "a       b", "longer  42"].join("\n"),
     );
+    // Display width handles emoji (🚨, ⚠️), combining marks (e + combining acute), and CJK wide chars accurately
+    expect(displayWidth("abc")).toBe(3);
+    expect(displayWidth("e\u0301")).toBe(1);
+    expect(displayWidth("⚠️ Alert")).toBe(8);
+    expect(displayWidth("🚨 P1")).toBe(5);
+    expect(displayWidth("日本語")).toBe(6);
+    const emojiTable = formatTable(["TITLE", "COL"], [["🚨 P1", "needs"], ["plain", "done"]]);
+    const lines = emojiTable.split("\n");
+    expect(lines[2]?.indexOf("needs")).toBe(lines[3]?.indexOf("done"));
     expect(formatTimestamp(1_700_000_000)).toBe("2023-11-14 22:13:20Z");
     expect(formatTimestamp(null)).toBe("-");
     expect(formatTimestamp("custom")).toBe("custom");

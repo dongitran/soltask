@@ -42,19 +42,24 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run lint
-      - name: Check neutrality on fork pull requests
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+      - name: Check neutrality on forks, fork PRs, and Dependabot PRs
+        if: >-
+          github.repository != 'dongitran/soltask' ||
+          (github.event_name == 'pull_request' &&
+            (github.event.pull_request.head.repo.full_name != github.repository ||
+              github.actor == 'dependabot[bot]' ||
+              github.event.pull_request.user.login == 'dependabot[bot]'))
         run: npm run neutrality -- --structural-only --history
       - name: Check neutrality
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: >-
+          github.repository == 'dongitran/soltask' &&
+          (github.event_name != 'pull_request' ||
+            (github.event.pull_request.head.repo.full_name == github.repository &&
+              github.actor != 'dependabot[bot]' &&
+              github.event.pull_request.user.login != 'dependabot[bot]'))
         env:
           NEUTRALITY_DENYLIST: ${{ secrets.NEUTRALITY_DENYLIST }}
-        run: |
-          if [[ -n "$NEUTRALITY_DENYLIST" ]]; then
-            npm run neutrality -- --history
-          else
-            npm run neutrality -- --structural-only --history
-          fi
+        run: npm run neutrality -- --history
 
   test:
     name: test (${{ matrix.os }}, node ${{ matrix.node-version }})
@@ -103,23 +108,30 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Verify package signatures
         run: npm audit signatures
-      - run: npm run build
       - name: Pack and verify package
         id: verify
         run: npm run verify:package -- --out-dir "${RUNNER_TEMP}/package"
-      - name: Check the tarball for neutrality on fork pull requests
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-        run: npm run neutrality -- --tarball --structural-only
-      - name: Check the tarball for neutrality
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - name: Check the verified tarball for neutrality on forks, fork PRs, and Dependabot PRs
+        if: >-
+          github.repository != 'dongitran/soltask' ||
+          (github.event_name == 'pull_request' &&
+            (github.event.pull_request.head.repo.full_name != github.repository ||
+              github.actor == 'dependabot[bot]' ||
+              github.event.pull_request.user.login == 'dependabot[bot]'))
         env:
+          FILENAME: ${{ steps.verify.outputs.filename }}
+        run: npm run neutrality -- --tarball-file "${RUNNER_TEMP}/package/${FILENAME}" --structural-only
+      - name: Check the verified tarball for neutrality
+        if: >-
+          github.repository == 'dongitran/soltask' &&
+          (github.event_name != 'pull_request' ||
+            (github.event.pull_request.head.repo.full_name == github.repository &&
+              github.actor != 'dependabot[bot]' &&
+              github.event.pull_request.user.login != 'dependabot[bot]'))
+        env:
+          FILENAME: ${{ steps.verify.outputs.filename }}
           NEUTRALITY_DENYLIST: ${{ secrets.NEUTRALITY_DENYLIST }}
-        run: |
-          if [[ -n "$NEUTRALITY_DENYLIST" ]]; then
-            npm run neutrality -- --tarball
-          else
-            npm run neutrality -- --tarball --structural-only
-          fi
+        run: npm run neutrality -- --tarball-file "${RUNNER_TEMP}/package/${FILENAME}"
       - name: Upload verified tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -142,6 +154,8 @@ jobs:
         node-version: [22, 24]
         include:
           - os: windows-latest
+            node-version: 24
+          - os: macos-latest
             node-version: 24
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

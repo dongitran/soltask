@@ -9,12 +9,14 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (path: string): string => readFileSync(join(root, path), "utf8");
 const manifest = JSON.parse(read("package.json")) as {
   dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
   scripts: Record<string, string>;
 };
 
 describe("package.json", () => {
-  it("has no runtime dependencies", () => {
+  it("has no runtime dependencies and pins @types/node to Node 22 matching engines.node", () => {
     expect(manifest.dependencies ?? {}).toEqual({});
+    expect(manifest.devDependencies?.["@types/node"]).toMatch(/^\^22\./);
   });
 
   it("installs the git hooks on a developer's machine and runs every guard before a release", () => {
@@ -92,22 +94,28 @@ describe("workflows", () => {
     }
   });
 
-  it("reads the full history for neutrality and falls back cleanly when NEUTRALITY_DENYLIST is unset", () => {
+  it("reads the full history for neutrality, fails closed on upstream non-Dependabot runs, and keeps structural-only for forks and Dependabot", () => {
     for (const name of ["ci", "neutrality"]) {
       const text = read(`.github/workflows/${name}.yml`);
       expect(text, name).toContain("fetch-depth: 0");
       expect(text, name).toContain("--history");
       expect(text, name).toContain("--structural-only --history");
+      expect(text, name).toContain("github.repository == 'dongitran/soltask'");
+      expect(text, name).toContain("dependabot[bot]");
+      expect(text, name).not.toContain('if [[ -n "$NEUTRALITY_DENYLIST" ]]');
     }
   });
 
-  it("gates npm publish strictly on manual workflow_dispatch with inputs.publish == true", () => {
+  it("gates npm publish strictly on manual workflow_dispatch without an environment override, scans the verified tarball directly, and smoke-tests macOS", () => {
     const ci = read(".github/workflows/ci.yml");
     expect(ci).toContain("github.event_name == 'workflow_dispatch'");
     expect(ci).toContain("inputs.publish == true");
     expect(ci).not.toContain("github.event_name == 'push' ||");
-    expect(ci).toContain("--tarball");
+    expect(ci).toContain("--tarball-file");
     expect(ci).toContain("windows-latest");
+    expect(ci).toContain("macos-latest");
+    const publishBlock = ci.slice(ci.indexOf("\n  publish:"), ci.indexOf("\n  release:"));
+    expect(publishBlock).not.toMatch(/^\s+environment:/m);
   });
 
   it("never prints the private denylist secret", () => {
@@ -196,6 +204,7 @@ describe("documentation", () => {
       "SOLTASK_UNLOCK_KEY",
       "SOLTASK_TOKEN",
       "SOLTASK_NSEC",
+      "SOLTASK_SSE_IDLE_MS",
       "SOLTASK_DEBUG",
     ]) {
       expect(readme, `README.md must document env var ${envVar}`).toContain(envVar);

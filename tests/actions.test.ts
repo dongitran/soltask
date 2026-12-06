@@ -742,6 +742,13 @@ describe("task creation and workflow action commands", () => {
       expect(tooManyMentions.stderr).toContain("At most 50 mentions");
 
       const fiftyOther = Array.from({ length: 50 }, (_, i) => (i + 1).toString(16).padStart(64, "0")).join(",");
+      setTaskReason("team", ROOT_1, {
+        type: "answer",
+        label: "Answer Machine Agent",
+        at: Math.floor(Date.now() / 1000) - 60,
+        by: "machine-agent",
+        forWho: [TEST_PUBKEY],
+      });
       const mergedOverflow = await run(["reply", "TM-1", "--answer", "--text", "overflow", "--mention", fiftyOther], sandbox);
       expect(mergedOverflow.code).toBe(EXIT_VALIDATION);
       expect(mergedOverflow.stderr).toContain("At most 50 mentions");
@@ -928,7 +935,7 @@ describe("task creation and workflow action commands", () => {
       expect(notEligible.code).toBe(EXIT_CONFLICT);
       expect(JSON.parse(notEligible.stdout)).toMatchObject({
         ok: false,
-        error: "not_eligible_approver",
+        error: "not_for_me",
         waiting_on: ["Reviewer One"],
       });
       expect(JSON.parse(notEligible.stdout)["message"]).toContain("--force");
@@ -1052,7 +1059,7 @@ describe("task creation and workflow action commands", () => {
       });
       const rejectNotElig = await run(["reject", "TM-2", "--reason", "Wait", "--json"], sandbox);
       expect(rejectNotElig.code).toBe(EXIT_CONFLICT);
-      expect(JSON.parse(rejectNotElig.stdout)).toMatchObject({ ok: false, error: "not_eligible_approver" });
+      expect(JSON.parse(rejectNotElig.stdout)).toMatchObject({ ok: false, error: "not_for_me" });
 
       // Closed/mismatched --card on reject --dry-run fails EXIT_CONFLICT without --force
       const rejectClosedCard = await run(
@@ -1658,6 +1665,182 @@ describe("task creation and workflow action commands", () => {
       // Validation errors
       expect((await run(["cancel", "TM-2", "--reason", "x".repeat(2_001)], sandbox)).code).toBe(EXIT_VALIDATION);
       expect((await run(["cancel", "TM-2", "--reason", "a", "--reason-stdin"], sandbox)).code).toBe(EXIT_VALIDATION);
+    });
+  });
+
+  describe("PR #10 structured conflict codes, action guards, --kind aliases, dry-run parity, and waterfalls", () => {
+    it("maps --kind agent and --kind plan aliases to kind='ask' on the wire and parallelizes Wave 1 in create", async () => {
+      fake.state.agents["team"]!.find((a) => a.id === "agent-lead")!.presence = "online";
+
+      // --kind agent -> defaults #general / agent-lead, wire kind="ask"
+      const agentDry = await run(
+        ["create", "-c", "team", "--kind", "agent", "--title", "Agent task", "--body", "Line 1\nLine 2", "--dry-run", "--json"],
+        sandbox,
+      );
+      expect(agentDry.code).toBe(EXIT_OK);
+      const agentDryDoc = JSON.parse(agentDry.stdout) as { payload: Record<string, unknown>; channel: string; entry: string };
+      expect(agentDryDoc.channel).toBe("general");
+      expect(agentDryDoc.entry).toBe("agent-lead");
+      expect(agentDryDoc.payload["kind"]).toBe("ask");
+
+      // create --dry-run preserves newlines in Preview:
+      const multiLineDry = await run(
+        ["create", "-c", "team", "--kind", "agent", "--title", "Multi", "--body", "First line\nSecond line", "--dry-run"],
+        sandbox,
+      );
+      expect(multiLineDry.code).toBe(EXIT_OK);
+      expect(multiLineDry.stdout).toContain("First line\nSecond line");
+
+      // Live create with --kind agent sends kind: "ask" on wire
+      const agentLive = await run(
+        ["create", "-c", "team", "--kind", "agent", "--title", "Live agent task", "--json"],
+        sandbox,
+      );
+      expect(agentLive.code).toBe(EXIT_OK);
+      expect(fake.lastRequest("POST", "/api/tasks")?.body).toMatchObject({ kind: "ask", entry: "agent-lead" });
+
+      // --kind plan -> defaults #plan / plan-agent in ops, wire kind="ask"
+      const planDry = await run(
+        ["create", "-c", "ops", "--kind", "plan", "--title", "Plan task", "--dry-run", "--json"],
+        sandbox,
+      );
+      expect(planDry.code).toBe(EXIT_OK);
+      const planDryDoc = JSON.parse(planDry.stdout) as { payload: Record<string, unknown>; channel: string; entry: string };
+      expect(planDryDoc.channel).toBe("plan");
+      expect(planDryDoc.entry).toBe("plan-agent");
+      expect(planDryDoc.payload["kind"]).toBe("ask");
+
+      // Wave 1 parallelization in create when -c is known: communities + agents + tasks all in parallel
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const parallelRes = await run(
+        ["create", "-c", "team", "--kind", "brainstorm", "--title", "Parallel wave", "--dry-run", "--json"],
+        sandbox,
+        {
+          clientOptions: {
+            fetchFn: async (input, init) => {
+              inFlight += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              await new Promise((r) => setTimeout(r, 15));
+              try {
+                return await fetch(input, init);
+              } finally {
+                inFlight -= 1;
+              }
+            },
+          },
+        },
+      );
+      expect(parallelRes.code).toBe(EXIT_OK);
+      expect(maxInFlight).toBeGreaterThanOrEqual(3);
+    });
+
+    it("enforces structured conflict error codes, reply/answer dry-run text+mentions, reply --answer guard, decide/nudge closed guards, and cancel preflight", async () => {
+      const tm1 = fake.state.tasks.get(`team:${ROOT_1}`)!;
+      const tm2 = fake.state.tasks.get(`team:${ROOT_2}`)!;
+
+      // 1. reply --answer rejects non-answer reason with wrong_task_reason unless --force
+      const wrongAnswer = await run(["reply", "TM-1", "--answer", "--text", "hi", "--json"], sandbox);
+      expect(wrongAnswer.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(wrongAnswer.stdout)).toMatchObject({ ok: false, error: "wrong_task_reason" });
+
+      const forcedAnswer = await run(["reply", "TM-1", "--answer", "--force", "--text", "hi", "--dry-run"], sandbox);
+      expect(forcedAnswer.code).toBe(EXIT_OK);
+      expect(forcedAnswer.stdout).toContain("Text: @Machine Agent hi");
+      expect(forcedAnswer.stdout).toContain("Mentions:");
+
+      // answer --dry-run text shows composed Text: and Mentions:
+      setTaskReason("team", ROOT_1, {
+        type: "answer",
+        label: "Answer Brainstorm Lead",
+        at: Math.floor(Date.now() / 1000) - 10,
+        by: "brainstorm-lead",
+        forWho: [TEST_PUBKEY],
+      });
+      const answerDryText = await run(["answer", "TM-1", "--text", "Go with B", "--dry-run"], sandbox);
+      expect(answerDryText.code).toBe(EXIT_OK);
+      expect(answerDryText.stdout).toContain("Text: @Brainstorm Lead Go with B");
+      expect(answerDryText.stdout).toContain("Mentions:");
+
+      // 2. Structured conflict codes: no_open_card, wrong_task_reason, quota_locked (+ until & retry_after), task_already_closed
+      const noCard = await run(["approve", "TM-2", "--json"], sandbox);
+      expect(noCard.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(noCard.stdout)).toMatchObject({ ok: false, error: "no_open_card" });
+
+      const wrongNudge = await run(["nudge", "TM-2", "--json"], sandbox);
+      expect(wrongNudge.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(wrongNudge.stdout)).toMatchObject({ ok: false, error: "wrong_task_reason" });
+
+      const futureUntil = Math.floor(Date.now() / 1000) + 120;
+      setTaskReason("team", ROOT_2, {
+        type: "retry",
+        label: "Retry after quota",
+        at: Math.floor(Date.now() / 1000) - 10,
+        by: "brainstorm-lead",
+        forWho: [TEST_PUBKEY],
+        until: futureUntil,
+      });
+      const quotaLocked = await run(["retry", "TM-2", "--json"], sandbox);
+      expect(quotaLocked.code).toBe(EXIT_CONFLICT);
+      const quotaDoc = JSON.parse(quotaLocked.stdout) as { error: string; until: number; retry_after: number };
+      expect(quotaDoc.error).toBe("quota_locked");
+      expect(quotaDoc.until).toBe(futureUntil);
+      expect(quotaDoc.retry_after).toBeGreaterThan(0);
+
+      // 3. decide eliminates wasted loadDirectory() & detail GET AND guards closed tasks unless --force
+      fake.requests.length = 0;
+      const decideOpen = await run(["decide", "-c", "team", "TM-1", "accepted", "--reason", "Looks good", "--dry-run", "--json"], sandbox);
+      expect(decideOpen.code).toBe(EXIT_OK);
+      expect(fake.requests.some((r) => r.path === "/api/agents")).toBe(false);
+      expect(fake.requests.some((r) => r.path === "/api/people")).toBe(false);
+      expect(fake.requests.some((r) => r.path === `/api/tasks/team/${ROOT_1}`)).toBe(false);
+
+      tm1.summary.col = "done";
+      tm1.state.col = "done";
+      const decideClosed = await run(["decide", "TM-1", "done", "--reason", "Closing", "--json"], sandbox);
+      expect(decideClosed.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(decideClosed.stdout)).toMatchObject({ ok: false, error: "task_already_closed" });
+
+      const decideForced = await run(["decide", "TM-1", "done", "--reason", "Re-recording", "--force", "--dry-run", "--json"], sandbox);
+      expect(decideForced.code).toBe(EXIT_OK);
+
+      // 4. nudge guards closed tasks with task_already_closed even under --force without --to
+      tm1.summary.col = "canceled";
+      tm1.state.col = "canceled";
+      const nudgeCanceledForce = await run(["nudge", "TM-1", "--force", "--json"], sandbox);
+      expect(nudgeCanceledForce.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(nudgeCanceledForce.stdout)).toMatchObject({ ok: false, error: "task_already_closed" });
+
+      // Explicit --to + --force overrides closed guard on nudge
+      const nudgeCanceledOverride = await run(["nudge", "TM-1", "--to", "brainstorm-lead", "--force", "--dry-run", "--json"], sandbox);
+      expect(nudgeCanceledOverride.code).toBe(EXIT_OK);
+
+      // 5. cancel uses resolveTaskTarget (ZERO detail GET on key ref), emits task_already_closed, and warns in --dry-run if member is not requester/admin
+      const cancelClosed = await run(["cancel", "TM-1", "--json"], sandbox);
+      expect(cancelClosed.code).toBe(EXIT_CONFLICT);
+      expect(JSON.parse(cancelClosed.stdout)).toMatchObject({ ok: false, error: "task_already_closed" });
+
+      fake.requests.length = 0;
+      const cancelDryNoDetail = await run(["cancel", "-c", "team", "TM-2", "--dry-run", "--json"], sandbox);
+      expect(cancelDryNoDetail.code).toBe(EXIT_OK);
+      expect(fake.requests.some((r) => r.path === `/api/tasks/team/${ROOT_2}`)).toBe(false);
+
+      // Member trying to cancel another requester's task -> dry-run authorization warning
+      const savedCfg = sandbox.config()!;
+      savedCfg["communities"] = [{ id: "team", role: "member", relay: "wss://relay.example.com/team" }];
+      sandbox.writeConfig(savedCfg);
+      const unauthDry = await run(["cancel", "-c", "team", "TM-2", "--dry-run", "--json"], sandbox);
+      expect(unauthDry.code).toBe(EXIT_OK);
+      const unauthDoc = JSON.parse(unauthDry.stdout) as { warnings?: string[] };
+      expect(unauthDoc.warnings?.length).toBeGreaterThan(0);
+
+      // Channel admin on remediation/incident task -> NO warning
+      tm2.summary.template = "remediation";
+      const chGen = fake.state.communities.find((c) => c.id === "team")!.channels.find((ch) => ch.id === tm2.summary.channel)!;
+      chGen.myRole = "admin";
+      const adminDry = await run(["cancel", "-c", "team", "TM-2", "--dry-run", "--json"], sandbox);
+      expect(adminDry.code).toBe(EXIT_OK);
+      expect(JSON.parse(adminDry.stdout)).not.toHaveProperty("warnings");
     });
   });
 });

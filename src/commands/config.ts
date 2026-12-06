@@ -1,7 +1,8 @@
-import { normalizeServerUrl, sameServerScope, saveConfig, withoutSessionFields } from "../config.js";
+import { normalizeServerUrl, sameServerScope, withoutSessionFields } from "../config.js";
+import { extractSavedCommunityIds, setCommunity, setServer, unsetCommunity, unsetServer } from "../config-store.js";
 import type { CommandContext, CommandSpec } from "../context.js";
 import { CliError, EXIT_OK, EXIT_VALIDATION } from "../errors.js";
-import { displayText, emitJson, out } from "../output.js";
+import { displayText, emitJson, errOut, out } from "../output.js";
 import { nonEmptyString, oneLine, type JsonObject } from "../util.js";
 import { PROGRAM } from "../version.js";
 
@@ -96,6 +97,11 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
     : {};
 
   if (ctx.global.dryRun) {
+    const knownCommunities = isServer ? [] : extractSavedCommunityIds(cfg);
+    const unknownWarning =
+      !isServer && knownCommunities.length > 0 && !knownCommunities.includes(value)
+        ? `Community '${value}' is not in your saved communities (${knownCommunities.join(", ")}).`
+        : undefined;
     const plan: JsonObject = {
       ok: true,
       dry_run: true,
@@ -105,11 +111,15 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
       value,
       previous,
       ...serverClearFields,
+      ...(unknownWarning === undefined ? {} : { warning: unknownWarning, known_communities: knownCommunities }),
     };
     if (ctx.global.json) {
       emitJson(plan);
     } else {
       out(`Dry run: would set ${key}=${displayText(value)} in ${displayText(ctx.configPath)}.`);
+      if (unknownWarning !== undefined) {
+        errOut(`Warning: ${displayText(unknownWarning)}`);
+      }
       if (sessionCleared) {
         out(
           `Dry run: would clear saved session${previous === null ? "" : ` for ${displayText(previous)}`}; run '${PROGRAM} login' for ${displayText(value)}.`,
@@ -124,27 +134,51 @@ export function cmdConfigSet(ctx: CommandContext): Promise<number> {
     return Promise.resolve(EXIT_OK);
   }
 
-  const nextCfg: JsonObject = { ...stripped, [key]: value };
-  saveConfig(ctx.configPath, nextCfg);
+  if (isServer) {
+    const res = setServer(ctx.configPath, value);
+    if (ctx.global.json) {
+      emitJson({
+        ok: true,
+        config_path: ctx.configPath,
+        key,
+        value: res.value,
+        previous: res.previous,
+        session_cleared: res.sessionCleared,
+        community_cleared: res.communityCleared,
+      });
+    } else {
+      out(`Set ${key}=${displayText(res.value)} in ${displayText(ctx.configPath)}.`);
+      if (res.sessionCleared) {
+        out(
+          `Cleared saved session${res.previous === null ? "" : ` for ${displayText(res.previous)}`}; run '${PROGRAM} login' for ${displayText(res.value)}.`,
+        );
+      }
+      if (res.communityCleared) {
+        out(
+          `Cleared saved community${res.previousCommunity === undefined ? "" : ` '${displayText(res.previousCommunity)}'`}.`,
+        );
+      }
+    }
+    return Promise.resolve(EXIT_OK);
+  }
 
+  const res = setCommunity(ctx.configPath, value);
+  const unknownWarning = res.unknownCommunity
+    ? `Community '${res.value}' is not in your saved communities (${res.knownCommunities.join(", ")}).`
+    : undefined;
   if (ctx.global.json) {
     emitJson({
       ok: true,
       config_path: ctx.configPath,
       key,
-      value,
-      previous,
-      ...serverClearFields,
+      value: res.value,
+      previous: res.previous,
+      ...(unknownWarning === undefined ? {} : { warning: unknownWarning, known_communities: res.knownCommunities }),
     });
   } else {
-    out(`Set ${key}=${displayText(value)} in ${displayText(ctx.configPath)}.`);
-    if (sessionCleared) {
-      out(
-        `Cleared saved session${previous === null ? "" : ` for ${displayText(previous)}`}; run '${PROGRAM} login' for ${displayText(value)}.`,
-      );
-    }
-    if (communityCleared) {
-      out(`Cleared saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`);
+    out(`Set ${key}=${displayText(res.value)} in ${displayText(ctx.configPath)}.`);
+    if (unknownWarning !== undefined) {
+      errOut(`Warning: ${displayText(unknownWarning)}`);
     }
   }
   return Promise.resolve(EXIT_OK);
@@ -203,30 +237,50 @@ export function cmdConfigUnset(ctx: CommandContext): Promise<number> {
     return Promise.resolve(EXIT_OK);
   }
 
-  if (existed || sessionCleared || communityCleared) {
-    saveConfig(ctx.configPath, stripped);
+  if (isServer) {
+    const res = unsetServer(ctx.configPath);
+    if (ctx.global.json) {
+      emitJson({
+        ok: true,
+        config_path: ctx.configPath,
+        key,
+        removed: res.existed,
+        previous: res.previous,
+        session_cleared: res.sessionCleared,
+        community_cleared: res.communityCleared,
+      });
+    } else {
+      if (res.existed) {
+        out(`Unset ${key} in ${displayText(ctx.configPath)}.`);
+      } else {
+        out(`Config key '${key}' was not set.`);
+      }
+      if (res.sessionCleared) {
+        out(`Cleared saved session${res.previous !== null ? ` for ${displayText(res.previous)}` : ""}.`);
+      }
+      if (res.communityCleared) {
+        out(
+          `Cleared saved community${res.previousCommunity === undefined ? "" : ` '${displayText(res.previousCommunity)}'`}.`,
+        );
+      }
+    }
+    return Promise.resolve(EXIT_OK);
   }
 
+  const res = unsetCommunity(ctx.configPath);
   if (ctx.global.json) {
     emitJson({
       ok: true,
       config_path: ctx.configPath,
       key,
-      removed: existed,
-      previous,
-      ...serverClearFields,
+      removed: res.existed,
+      previous: res.previous,
     });
   } else {
-    if (existed) {
+    if (res.existed) {
       out(`Unset ${key} in ${displayText(ctx.configPath)}.`);
     } else {
       out(`Config key '${key}' was not set.`);
-    }
-    if (sessionCleared) {
-      out(`Cleared saved session${previous !== null ? ` for ${displayText(previous)}` : ""}.`);
-    }
-    if (communityCleared) {
-      out(`Cleared saved community${previousCommunity === undefined ? "" : ` '${displayText(previousCommunity)}'`}.`);
     }
   }
   return Promise.resolve(EXIT_OK);

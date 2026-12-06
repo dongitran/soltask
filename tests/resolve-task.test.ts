@@ -142,6 +142,16 @@ describe("shared task resolver (<community>:<ref>, 64-hex fast path, archived ta
     const missing = await run(["show", "ff".repeat(32), "--json"], sandbox);
     expect(missing.code).toBe(EXIT_RUNTIME);
     expect(JSON.parse(missing.stdout)).toMatchObject({ ok: false, error: "not_found", status: 404 });
+
+    // 6. Direct single-task 404 (scoped 64-hex lookup) also normalizes error to "not_found" preserving status & server_error
+    const directMissing = await run(["show", `team:${"ee".repeat(32)}`, "--json"], sandbox);
+    expect(directMissing.code).toBe(EXIT_RUNTIME);
+    expect(JSON.parse(directMissing.stdout)).toMatchObject({
+      ok: false,
+      error: "not_found",
+      status: 404,
+      server_error: expect.any(String),
+    });
   });
 
   it("warns on stderr in non-JSON mode when --wait-live times out, stays silent in JSON mode, and forwards AbortSignal", async () => {

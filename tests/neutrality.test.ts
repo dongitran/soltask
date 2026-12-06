@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,6 +17,7 @@ import {
   maskPath,
   parseDenylist,
   readTarball,
+  sanitizeNpmEnv,
   scanDenylist,
   scanGitLog,
   scanLockfile,
@@ -229,4 +231,62 @@ describe("paths, denylist, lockfile, git log, and tarball scanning", () => {
     expect(logSpy).toHaveBeenCalled();
     expect(errSpy).toHaveBeenCalled();
   });
+
+  it("strips inherited npm_config_dry_run case-insensitively unless --dry-run is explicitly requested", () => {
+    const dirty = {
+      PATH: "/usr/bin",
+      npm_config_dry_run: "true",
+      NPM_CONFIG_DRY_RUN: "true",
+      Npm_Config_Dry_Run: "true",
+      "npm_config_dry-run": "true",
+      npm_config_loglevel: "warn",
+    };
+    expect(sanitizeNpmEnv(["pack", "--json"], dirty)).toEqual({
+      PATH: "/usr/bin",
+      npm_config_loglevel: "warn",
+    });
+    expect(sanitizeNpmEnv(["pack", "--dry-run", "--json"], dirty)).toEqual(dirty);
+  });
+
+  it("packs and scans a real tarball cleanly even when npm_config_dry_run=true is inherited", () => {
+    const pkgDir = mkTempDir();
+    mkdirSync(join(pkgDir, "dist"), { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({ name: "soltask-fixture", version: "0.0.1", files: ["dist", "README.md", "LICENSE"] }),
+    );
+    writeFileSync(join(pkgDir, "LICENSE"), "MIT\n");
+    writeFileSync(join(pkgDir, "README.md"), "# fixture\n");
+    writeFileSync(join(pkgDir, "dist", "index.js"), "export const ok = true;\n");
+
+    const scriptPath = fileURLToPath(new URL("../scripts/check-neutrality.mjs", import.meta.url));
+    const out = execFileSync(process.execPath, [scriptPath, "--tarball", "--structural-only"], {
+      cwd: pkgDir,
+      env: { ...process.env, npm_config_dry_run: "true" },
+      encoding: "utf8",
+    });
+    expect(out).toContain("check-neutrality: ok");
+    expect(readdirSync(pkgDir).filter((name) => name.endsWith(".tgz"))).toEqual([]);
+  }, 60_000);
+
+  it("keeps npm pack --dry-run working without writing a tarball during denylist checks", () => {
+    const pkgDir = mkTempDir();
+    mkdirSync(join(pkgDir, "dist"), { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({ name: "soltask-fixture", version: "0.0.1", files: ["dist", "README.md", "LICENSE"] }),
+    );
+    writeFileSync(join(pkgDir, "LICENSE"), "MIT\n");
+    writeFileSync(join(pkgDir, "README.md"), "# fixture\n");
+    writeFileSync(join(pkgDir, "dist", "index.js"), "export const ok = true;\n");
+
+    const scriptPath = fileURLToPath(new URL("../scripts/check-neutrality.mjs", import.meta.url));
+    const out = execFileSync(process.execPath, [scriptPath], {
+      cwd: pkgDir,
+      env: { ...process.env, NEUTRALITY_DENYLIST: "forbidden-word\n" },
+      encoding: "utf8",
+    });
+    expect(out).toContain("check-neutrality: ok");
+    expect(readdirSync(pkgDir).filter((name) => name.endsWith(".tgz"))).toEqual([]);
+  }, 60_000);
 });

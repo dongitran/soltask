@@ -339,7 +339,7 @@ soltask cancel TM-2 --reason "Superseded by TM-5."
 
 ### Updates & Self-Update
 
-Globally installed `soltask` binaries (`npm`, `pnpm`, `yarn`, `bun`, or `volta`) automatically check for a newer stable release at most once every 60 minutes before running normal commands, upgrade with `--ignore-scripts`, and re-execute the requested command. Update notices and debug output go strictly to stderr so `--json`/`--jsonl` stdout stays clean. Automatic updates are skipped on `--help`, `--version`, `--dry-run`, `self-update`, `CI`, `NO_UPDATE_NOTIFIER`, `NODE_ENV=test`, `VITEST`, local checkouts, `npx`/`dlx`, and when `SOLTASK_AUTO_UPDATE=off`. State and lock files live under `<config-dir>/updates/` (`~/.config/soltask/updates/soltask.json` on POSIX; `%APPDATA%\soltask\updates\soltask.json` on Windows) and are never created when disabled or in `--check`/`--dry-run` mode.
+Globally installed `soltask` binaries (`npm`, `pnpm`, `yarn`, `bun`, or `volta`) automatically check for a newer stable release at most once every 60 minutes before running normal commands, upgrade with `--ignore-scripts`, and re-execute the requested command. Update notices and debug output go strictly to stderr so `--json`/`--jsonl` stdout stays clean. Automatic updates are skipped on `--help`, `--version`, `--dry-run`, `self-update`, `skill sync`, `CI`, `NO_UPDATE_NOTIFIER`, `NODE_ENV=test`, `VITEST`, local checkouts, `npx`/`dlx`, and when `SOLTASK_AUTO_UPDATE=off`. State and lock files live under `<config-dir>/updates/` (`~/.config/soltask/updates/soltask.json` on POSIX; `%APPDATA%\soltask\updates\soltask.json` on Windows) and are never created when disabled or in `--check`/`--dry-run` mode.
 
 | Command | Usage | Key Options |
 | --- | --- | --- |

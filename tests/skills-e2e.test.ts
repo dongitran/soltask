@@ -587,9 +587,9 @@ describe("global skill auto-sync real subprocess E2E", () => {
   it("syncs the NEW 9.9.9 SKILL.md via Layer 2 during real auto-update, preserves symlinks, re-execs cleanly, and hits cache", async () => {
     const oldSkill = Buffer.from("---\nname: soltask\ndescription: Use when testing old version.\n---\n# Old 0.3.3 Skill\n", "utf8");
     const newSkill = Buffer.from("---\nname: soltask\ndescription: Use when testing upgraded version.\n---\n# New 9.9.9 Skill\n", "utf8");
-    const registry = await startMockRegistry(builtDistDir, "9.9.9", newSkill);
     const dirs = createIsolatedDirs();
     tempRoots.push(dirs.root);
+    const registry = await startMockRegistry(builtDistDir, "9.9.9", newSkill);
 
     try {
       const { binPath } = seedInstalledPrefix(dirs, builtDistDir, "0.3.3", oldSkill);
@@ -660,9 +660,9 @@ describe("global skill auto-sync real subprocess E2E", () => {
   it("syncs the NEW 9.9.9 SKILL.md via Layer 2 during manual soltask self-update --json with pure JSON stdout", async () => {
     const oldSkill = Buffer.from("---\nname: soltask\ndescription: Use when testing old manual skill.\n---\n# Old Manual\n", "utf8");
     const newSkill = Buffer.from("---\nname: soltask\ndescription: Use when testing new manual skill.\n---\n# New Manual 9.9.9\n", "utf8");
-    const registry = await startMockRegistry(builtDistDir, "9.9.9", newSkill);
     const dirs = createIsolatedDirs();
     tempRoots.push(dirs.root);
+    const registry = await startMockRegistry(builtDistDir, "9.9.9", newSkill);
 
     try {
       const { binPath } = seedInstalledPrefix(dirs, builtDistDir, "0.3.3", oldSkill);

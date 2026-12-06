@@ -387,7 +387,7 @@ describe("extractModuleSpecifiers and findPostinstallProblems", () => {
       'postinstall graph (dist/postinstall.js) imports outside dist/: "../package.json"',
     ]);
 
-    // Symlinked relative module inside dist/ is rejected via lstatSync
+    // Symlinked relative module inside dist/ is rejected via O_NOFOLLOW/no-follow read verification
     const symPkg = mkPkg();
     const externalJs = join(mkPkg(), "external.js");
     writeFileSync(externalJs, "export const x = 1;\n");
@@ -396,6 +396,14 @@ describe("extractModuleSpecifiers and findPostinstallProblems", () => {
     symlinkSync(externalJs, join(symPkg, "dist", "skills", "sync.js"));
     expect(findPostinstallProblems(symPkg)).toEqual([
       'postinstall graph (dist/postinstall.js) imports symlinked module: "./skills/sync.js"',
+    ]);
+
+    // Symlinked dist/postinstall.js entrypoint itself is rejected as non-regular file
+    const symEntryPkg = mkPkg();
+    mkdirSync(join(symEntryPkg, "dist"), { recursive: true });
+    symlinkSync(externalJs, join(symEntryPkg, "dist", "postinstall.js"));
+    expect(findPostinstallProblems(symEntryPkg)).toEqual([
+      "postinstall entrypoint must be a regular file: dist/postinstall.js",
     ]);
   });
 });

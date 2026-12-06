@@ -20,7 +20,21 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -172,32 +186,78 @@ export function extractModuleSpecifiers(source) {
   return hits.map(([, specifier]) => specifier);
 }
 
+function readRegularUtf8NoFollow(absPath) {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd;
+  try {
+    fd = openSync(absPath, fsConstants.O_RDONLY | noFollow);
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+    if (code === "ELOOP") {
+      return { kind: "symlink" };
+    }
+    if (noFollow === 0) {
+      try {
+        if (lstatSync(absPath).isSymbolicLink()) {
+          return { kind: "symlink" };
+        }
+      } catch {
+        // Fall through to error classification below.
+      }
+    }
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { kind: "missing" };
+    }
+    return { kind: "not-file" };
+  }
+
+  let content;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { kind: "not-file" };
+    }
+    content = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+
+  if (noFollow === 0) {
+    try {
+      if (lstatSync(absPath).isSymbolicLink()) {
+        return { kind: "symlink" };
+      }
+    } catch {
+      // Ignore post-read lstat errors when O_NOFOLLOW is unavailable.
+    }
+  }
+  return { kind: "ok", content };
+}
+
 /** Verifies `dist/postinstall.js` and its transitive relative import graph use only `node:*` built-ins and files inside `dist/`. */
 export function findPostinstallProblems(packageRoot) {
   const problems = [];
   const distRoot = resolve(packageRoot, "dist");
   const entryRel = "dist/postinstall.js";
   const entryAbs = resolve(packageRoot, entryRel);
-  let entryStat;
-  try {
-    entryStat = lstatSync(entryAbs);
-  } catch {
+  const entry = readRegularUtf8NoFollow(entryAbs);
+  if (entry.kind === "missing") {
     return [`missing postinstall entrypoint: ${entryRel}`];
   }
-  if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
+  if (entry.kind === "symlink" || entry.kind === "not-file") {
     return [`postinstall entrypoint must be a regular file: ${entryRel}`];
   }
-  const entrySource = readFileSync(entryAbs, "utf8");
-  if (entrySource.trim() === "") {
+  if (entry.content.trim() === "") {
     return [`postinstall entrypoint is empty: ${entryRel}`];
   }
 
   const visited = new Set([entryAbs]);
+  const sourcesByPath = new Map([[entryAbs, entry.content]]);
   const queue = [entryAbs];
   while (queue.length > 0) {
     const current = queue.shift();
     const relFromPkg = relative(packageRoot, current).split(sep).join("/");
-    const source = current === entryAbs ? entrySource : readFileSync(current, "utf8");
+    const source = sourcesByPath.get(current) ?? "";
     for (const specifier of extractModuleSpecifiers(source)) {
       if (specifier.startsWith("node:")) {
         continue;
@@ -212,25 +272,21 @@ export function findPostinstallProblems(packageRoot) {
         problems.push(`postinstall graph (${relFromPkg}) imports outside dist/: ${JSON.stringify(specifier)}`);
         continue;
       }
-      let targetStat;
-      try {
-        targetStat = lstatSync(targetAbs);
-      } catch {
+      if (visited.has(targetAbs)) {
+        continue;
+      }
+      const target = readRegularUtf8NoFollow(targetAbs);
+      if (target.kind === "missing" || target.kind === "not-file") {
         problems.push(`postinstall graph (${relFromPkg}) references missing relative module: ${JSON.stringify(specifier)}`);
         continue;
       }
-      if (targetStat.isSymbolicLink()) {
+      if (target.kind === "symlink") {
         problems.push(`postinstall graph (${relFromPkg}) imports symlinked module: ${JSON.stringify(specifier)}`);
         continue;
       }
-      if (!targetStat.isFile()) {
-        problems.push(`postinstall graph (${relFromPkg}) references missing relative module: ${JSON.stringify(specifier)}`);
-        continue;
-      }
-      if (!visited.has(targetAbs)) {
-        visited.add(targetAbs);
-        queue.push(targetAbs);
-      }
+      visited.add(targetAbs);
+      sourcesByPath.set(targetAbs, target.content);
+      queue.push(targetAbs);
     }
   }
   return problems;
@@ -374,7 +430,7 @@ function smokeTest(tarballPath, projectDir, expectedVersion) {
   }
   try {
     const out = run(["--help"]);
-    if (!out.includes("Usage: soltask") || !out.includes("login")) {
+    if (!out.includes("Usage: soltask") || !out.includes("login") || !out.includes("skill")) {
       problems.push("soltask --help did not print the expected usage text");
     }
   } catch (error) {
@@ -429,9 +485,18 @@ function main() {
       const unpackedPkg = join(unpacked, "package");
       problems.push(...findManifestProblems(JSON.parse(readFileSync(join(unpackedPkg, "package.json"), "utf8"))));
       const entryPath = join(unpackedPkg, "dist", "index.js");
-      problems.push(...findEntrypointProblems(readFileSync(entryPath)));
+      let entryContent;
+      let entryMode;
+      const entryFd = openSync(entryPath, fsConstants.O_RDONLY);
+      try {
+        entryContent = readFileSync(entryFd);
+        entryMode = fstatSync(entryFd).mode;
+      } finally {
+        closeSync(entryFd);
+      }
+      problems.push(...findEntrypointProblems(entryContent));
       problems.push(...findPostinstallProblems(unpackedPkg));
-      if (!isWindows && (statSync(entryPath).mode & 0o111) === 0) {
+      if (!isWindows && (entryMode & 0o111) === 0) {
         problems.push("dist/index.js is not executable in the tarball");
       }
     }

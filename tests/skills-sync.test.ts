@@ -793,10 +793,11 @@ describe("isGlobalPostinstall and runPostinstallSync", () => {
       homeDirectory: home,
       packageDirectory: pkgDir,
       currentVersion: "0.3.3",
-      geteuid: () => {
+      geteuid: () => 1000,
+      now: () => {
         throw new Error("boom");
       },
     });
-    expect(failOpen.kind).toBe("skipped");
+    expect(failOpen).toEqual({ kind: "skipped", reason: "boom" });
   });
 });

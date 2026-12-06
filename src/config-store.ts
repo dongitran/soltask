@@ -13,7 +13,7 @@ import {
   withoutSessionFields,
 } from "./config.js";
 import { CliError, EXIT_RUNTIME } from "./errors.js";
-import { isProcessAlive, readLockMeta, tryLstat } from "./fsutil.js";
+import { isProcessAlive, readLockMeta, sleepSync, tryLstat } from "./fsutil.js";
 import type { MeCommunity, MeProfile } from "./types.js";
 import { errorCode, errorMessage, isObject, nonEmptyString, utcNowIso, type JsonObject } from "./util.js";
 
@@ -22,15 +22,6 @@ const DEFAULT_LOCK_STALE_MS = 10_000;
 const DEFAULT_LOCK_MIN_BACKOFF_MS = 10;
 const DEFAULT_LOCK_MAX_BACKOFF_MS = 25;
 const FRESH_EMPTY_LOCK_GRACE_MS = 200;
-
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSync(ms: number): void {
-  if (ms <= 0) {
-    return;
-  }
-  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
-}
 
 function sleepJittered(remaining: number, minBackoffMs: number, maxBackoffMs: number): void {
   const span = maxBackoffMs - minBackoffMs;

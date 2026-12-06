@@ -49,6 +49,14 @@ and its CI/release workflows.
   shell from the OS temp directory with `--ignore-scripts`, `npm_config_ignore_scripts=true`, and stripped `SOLTASK_*`
   and unsafe `npm_config_*` env vars, using symlink-refusing `0600`/`0700` state and nonce-verified lockfiles with no
   privilege escalation.
+- **Agent skill synchronization.** The package declares only `"postinstall": "node dist/postinstall.js"`, whose entire
+  transitive import graph is verified to use only `node:*` built-ins and compiled files inside `dist/`. Automatic sync
+  (`postinstall`, post-upgrade `self-update` hook, and cached pre-command check) fails open with zero stdout, targets
+  only already-installed global coding-agent directories (never creating folders for uninstalled tools), refuses
+  symlinks at every path segment from detection root through `SKILL.md` (`skipped-symlink`), writes files atomically,
+  stores cache metadata in symlink-refusing `0600`/`0700` `<config-dir>/updates/skill-sync.json`, skips local installs,
+  ephemeral runners, `CI`, test environments, `--dry-run`, and POSIX `sudo` root sessions, and can be disabled with
+  `SOLTASK_SKILL_SYNC=off`.
 - **Zero runtime dependencies.** `dependencies` is empty, leaving no transitive runtime supply chain to audit.
 
 ## Supply-chain and release protections

@@ -249,7 +249,7 @@ export interface PathContext {
   home?: string;
 }
 
-function expandHome(path: string, home: string): string {
+export function expandHome(path: string, home: string): string {
   if (path === "~") {
     return home;
   }

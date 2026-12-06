@@ -6,6 +6,7 @@ import type { ApiClientOptions } from "../../src/client.js";
 import { runCli } from "../../src/cli.js";
 import type { InputStream } from "../../src/context.js";
 import type { SelfUpdateRuntime } from "../../src/self-update/run.js";
+import type { SkillSyncRuntime } from "../../src/skills/sync.js";
 import { TEST_NSEC, type FakeServer } from "./fake-server.js";
 
 export class CaptureStream extends Writable {
@@ -52,6 +53,7 @@ export interface RunOptions {
   clientOptions?: ApiClientOptions;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   selfUpdate?: Partial<SelfUpdateRuntime>;
+  skillSync?: Partial<SkillSyncRuntime>;
   cwd?: string;
 }
 
@@ -79,6 +81,7 @@ export async function run(argv: string[], sandbox: Sandbox, options: RunOptions 
     ...(options.clientOptions === undefined ? {} : { clientOptions: options.clientOptions }),
     ...(options.sleepFn === undefined ? {} : { sleepFn: options.sleepFn }),
     ...(options.selfUpdate === undefined ? {} : { selfUpdate: options.selfUpdate }),
+    ...(options.skillSync === undefined ? {} : { skillSync: options.skillSync }),
   });
   return { code, stdout: stdout.text(), stderr: stderr.text() };
 }

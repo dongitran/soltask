@@ -29,6 +29,7 @@ import {
   ENV_UPDATE_INTERVAL_MINUTES,
 } from "../src/self-update/policy.js";
 import { ENV_NPM_REGISTRY } from "../src/self-update/registry.js";
+import { ENV_SKILL_SYNC, ENV_SKILL_SYNC_DEBUG } from "../src/skills/policy.js";
 import { scanPath, scanText } from "../scripts/check-neutrality.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -51,6 +52,8 @@ const EXPECTED_ENV_VARS = [
   ENV_NPM_REGISTRY,
   ENV_UPDATE_DEBUG,
   ENV_REEXEC_MARKER,
+  ENV_SKILL_SYNC,
+  ENV_SKILL_SYNC_DEBUG,
 ] as const;
 
 interface ParsedFrontmatter {
@@ -163,13 +166,12 @@ describe("bundled soltask skill (skills/soltask/SKILL.md)", () => {
     }
   });
 
-  it("stays strictly tool-agnostic, structurally neutral, and free of out-of-scope or nonexistent commands", () => {
+  it("stays strictly tool-agnostic, structurally neutral, documents skill sync, and stays free of nonexistent commands", () => {
     const content = readSkill();
     expect(scanPath(SKILL_REL_PATH)).toEqual([]);
     expect(scanText(content, SKILL_REL_PATH)).toEqual([]);
-    expect(content).not.toMatch(/\bskill sync\b/i);
-    expect(content).not.toMatch(/\bpostinstall\b/i);
-    expect(content).not.toMatch(/\bSOLTASK_SKILL_SYNC\b/);
+    expect(content).toMatch(/\bskill sync\b/);
+    expect(content).toMatch(/\bSOLTASK_SKILL_SYNC\b/);
     expect(content).not.toMatch(/`reopen\b|soltask reopen\b/);
     expect(content).not.toMatch(/--if-status|--if-last/);
   });

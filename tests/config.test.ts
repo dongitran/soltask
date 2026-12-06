@@ -1,0 +1,279 @@
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  ENV_COMMUNITY,
+  ENV_CONFIG,
+  ENV_COOKIE,
+  ENV_SERVER,
+  ENV_TOKEN,
+  ENV_UNLOCK_KEY,
+  configPermWarning,
+  hasEnvCredentials,
+  hasSavedCredentials,
+  inspectConfigFile,
+  isNonLoopbackHttp,
+  loadConfig,
+  normalizeServerUrl,
+  parseCookiePair,
+  resolveCommunity,
+  resolveConfigPath,
+  resolveServer,
+  resolveSession,
+  sameServerOrigin,
+  saveConfig,
+  serverOrigin,
+  withoutSessionFields,
+} from "../src/config.js";
+import { CliError, EXIT_AUTH, EXIT_VALIDATION } from "../src/errors.js";
+
+const dirs: string[] = [];
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "soltask-config-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (dirs.length > 0) {
+    const dir = dirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("URL validation and origin helpers", () => {
+  it("normalizes valid http(s) URLs and keeps deliberate base paths", () => {
+    expect(normalizeServerUrl("https://board.example.com/")).toBe("https://board.example.com");
+    expect(normalizeServerUrl("https://board.example.com/sub/path///")).toBe("https://board.example.com/sub/path");
+    expect(normalizeServerUrl("http://127.0.0.1:3000/")).toBe("http://127.0.0.1:3000");
+    expect(normalizeServerUrl("http://[::1]:8080/")).toBe("http://[::1]:8080");
+  });
+
+  it("rejects empty, credentialed, query/fragment, control-char, non-http, and invalid-port URLs", () => {
+    expect(() => normalizeServerUrl("")).toThrow(CliError);
+    try {
+      normalizeServerUrl("   ");
+    } catch (err) {
+      expect((err as CliError).exitCode).toBe(EXIT_AUTH);
+    }
+    for (const bad of [
+      "https://user:secret@board.example.com",
+      "https://board.example.com?a=1",
+      "https://board.example.com#frag",
+      "ftp://board.example.com",
+      "https:///board.example.com",
+      "http://board.example.com:0",
+      "https://board.example.com/\nheader",
+      "not-a-url",
+    ]) {
+      try {
+        normalizeServerUrl(bad);
+        expect.unreachable(`expected ${bad} to fail`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(CliError);
+        expect((err as CliError).exitCode).toBe(EXIT_VALIDATION);
+        expect((err as CliError).message).not.toContain("secret");
+      }
+    }
+  });
+
+  it("compares exact origins and detects non-loopback cleartext HTTP", () => {
+    expect(serverOrigin("https://BOARD.example.com/a")).toEqual(["https", "board.example.com", 443]);
+    expect(serverOrigin("http://localhost/x")).toEqual(["http", "localhost", 80]);
+    expect(serverOrigin("ftp://example.com")).toBeNull();
+    expect(serverOrigin("bad")).toBeNull();
+
+    expect(sameServerOrigin("https://board.example.com:443/a", "https://BOARD.example.com/b")).toBe(true);
+    expect(sameServerOrigin("https://board.example.com", "http://board.example.com")).toBe(false);
+    expect(sameServerOrigin("https://board.example.com:8443", "https://board.example.com")).toBe(false);
+
+    expect(isNonLoopbackHttp("http://board.example.com")).toBe(true);
+    expect(isNonLoopbackHttp("https://board.example.com")).toBe(false);
+    expect(isNonLoopbackHttp("http://127.0.0.1:3000")).toBe(false);
+    expect(isNonLoopbackHttp("http://localhost:3000")).toBe(false);
+    expect(isNonLoopbackHttp("http://[::1]:3000")).toBe(false);
+    expect(isNonLoopbackHttp("not-a-url")).toBe(false);
+  });
+});
+
+describe("resolveConfigPath, loadConfig, saveConfig, and permissions", () => {
+  it("resolves config path across CLI flag, env var, XDG, and Windows APPDATA", () => {
+    const tildeCustom = ["~", "custom.json"].join("/");
+    const tildeEnv = ["~", "env.json"].join("/");
+    expect(resolveConfigPath(tildeCustom, { env: {}, home: "/tmp/h", platform: "linux" })).toBe(join("/tmp/h", "custom.json"));
+    expect(resolveConfigPath("~", { env: {}, home: "/tmp/h", platform: "linux" })).toBe("/tmp/h");
+    expect(resolveConfigPath(undefined, { env: { [ENV_CONFIG]: tildeEnv }, home: "/tmp/h", platform: "linux" })).toBe(
+      join("/tmp/h", "env.json"),
+    );
+    expect(resolveConfigPath(undefined, { env: { XDG_CONFIG_HOME: "/tmp/xdg" }, home: "/tmp/h", platform: "linux" })).toBe(
+      join("/tmp/xdg", "soltask", "config.json"),
+    );
+    expect(resolveConfigPath(undefined, { env: {}, home: "/tmp/h", platform: "linux" })).toBe(
+      join("/tmp/h", ".config", "soltask", "config.json"),
+    );
+    expect(resolveConfigPath(undefined, { env: { APPDATA: "C:\\AppData" }, home: "C:\\H", platform: "win32" })).toBe(
+      join("C:\\AppData", "soltask", "config.json"),
+    );
+  });
+
+  it("saves atomically with 0600 mode, strips nsec/password, and loads cleanly", () => {
+    const dir = tempDir();
+    const cfgPath = join(dir, "cfg", "config.json");
+    expect(loadConfig(cfgPath)).toEqual({});
+
+    saveConfig(cfgPath, {
+      server: "https://board.example.com",
+      cookie_name: "task_board_session_3000",
+      cookie_value: "sid_123",
+      unlock: "u".repeat(43),
+      nsec: "should-never-persist",
+      password: "should-never-persist",
+    });
+
+    const raw = readFileSync(cfgPath, "utf8");
+    expect(raw).not.toContain("should-never-persist");
+    expect(raw).not.toContain("nsec");
+    expect(loadConfig(cfgPath)).toMatchObject({
+      server: "https://board.example.com",
+      cookie_name: "task_board_session_3000",
+      cookie_value: "sid_123",
+    });
+
+    if (process.platform !== "win32") {
+      expect(statSync(cfgPath).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir, "cfg")).mode & 0o777).toBe(0o700);
+      expect(configPermWarning(cfgPath, "linux")).toBeNull();
+      chmodSync(cfgPath, 0o644);
+      expect(configPermWarning(cfgPath, "linux")).toContain("chmod 600");
+    }
+    expect(inspectConfigFile(cfgPath, "win32").ok).toBe(true);
+    expect(configPermWarning(cfgPath, "win32")).toContain("Windows ACLs");
+  });
+
+  it("refuses symlinked config files, symlinked parent directories, directories, and non-object JSON", () => {
+    const dir = tempDir();
+    const target = join(dir, "real.json");
+    writeFileSync(target, "{}");
+
+    const symFile = join(dir, "link.json");
+    symlinkSync(target, symFile);
+    expect(() => loadConfig(symFile)).toThrow(/symbolic link/);
+    expect(() => saveConfig(symFile, {})).toThrow(/symbolic link/);
+    expect(inspectConfigFile(symFile).ok).toBe(false);
+
+    const realDir = join(dir, "real-dir");
+    mkdirSync(realDir);
+    const symDir = join(dir, "sym-dir");
+    symlinkSync(realDir, symDir);
+    const insideSymDir = join(symDir, "config.json");
+    expect(() => loadConfig(insideSymDir)).toThrow(/symbolic link/);
+    expect(() => saveConfig(insideSymDir, {})).toThrow(/symbolic link/);
+    expect(inspectConfigFile(insideSymDir).ok).toBe(false);
+
+    const dirAsFile = join(dir, "dir-as-file");
+    mkdirSync(dirAsFile);
+    expect(() => loadConfig(dirAsFile)).toThrow(/not a regular file/);
+    expect(inspectConfigFile(dirAsFile).ok).toBe(false);
+
+    const arrayJson = join(dir, "array.json");
+    writeFileSync(arrayJson, "[]");
+    expect(() => loadConfig(arrayJson)).toThrow(/JSON object/);
+
+    const emptyFile = join(dir, "empty.json");
+    writeFileSync(emptyFile, "\uFEFF   ");
+    expect(loadConfig(emptyFile)).toEqual({});
+  });
+
+  it("clears session keys cleanly without dropping server or community defaults", () => {
+    const { config, removed } = withoutSessionFields({
+      server: "https://board.example.com",
+      community: "team",
+      cookie_name: "task_board_session_3000",
+      cookie_value: "sid",
+      unlock: "u".repeat(43),
+      pubkey: "a".repeat(64),
+      saved_at: "2026-01-01T00:00:00Z",
+    });
+    expect(removed).toBe(true);
+    expect(config).toEqual({ server: "https://board.example.com", community: "team" });
+    expect(withoutSessionFields(config).removed).toBe(false);
+  });
+});
+
+describe("resolveServer, resolveCommunity, and resolveSession", () => {
+  it("resolves server and community precedence", () => {
+    const cfg = { server: "https://saved.example.com", community: "ops" };
+    expect(resolveServer("https://flag.example.com/", cfg, { [ENV_SERVER]: "https://env.example.com" })).toBe("https://flag.example.com");
+    expect(resolveServer(undefined, cfg, { [ENV_SERVER]: "https://env.example.com/" })).toBe("https://env.example.com");
+    expect(resolveServer(undefined, cfg, {})).toBe("https://saved.example.com");
+
+    expect(resolveCommunity("flag-c", cfg, { [ENV_COMMUNITY]: "env-c" })).toBe("flag-c");
+    expect(resolveCommunity(undefined, cfg, { [ENV_COMMUNITY]: "env-c" })).toBe("env-c");
+    expect(resolveCommunity(undefined, cfg, {})).toBe("ops");
+  });
+
+  it("enforces origin binding on saved sessions and supports env cookie/bearer overrides", () => {
+    expect(parseCookiePair("task_board_session_3000=abc123; Path=/")).toEqual({
+      name: "task_board_session_3000",
+      value: "abc123",
+    });
+    expect(parseCookiePair("invalid")).toBeNull();
+    expect(parseCookiePair("bad name=abc")).toBeNull();
+    expect(parseCookiePair("empty=")).toBeNull();
+
+    const savedCfg = {
+      server: "https://board.example.com/app",
+      cookie_name: "task_board_session_3000",
+      cookie_value: "sid_saved",
+      unlock: "u".repeat(43),
+    };
+    expect(hasSavedCredentials(savedCfg)).toBe(true);
+    expect(hasSavedCredentials({})).toBe(false);
+
+    // Same origin (even different path) -> uses saved cookie session.
+    expect(resolveSession(savedCfg, "https://board.example.com:443/other", {})).toEqual({
+      mode: "cookie",
+      source: "config",
+      cookieName: "task_board_session_3000",
+      cookieValue: "sid_saved",
+      unlock: "u".repeat(43),
+    });
+
+    // Different origin -> refuses saved credentials!
+    expect(resolveSession(savedCfg, "https://other.example.com", {})).toBeNull();
+    expect(resolveSession(savedCfg, "http://board.example.com", {})).toBeNull();
+    expect(resolveSession(savedCfg, "not-a-url", {})).toBeNull();
+
+    // Env cookie + unlock overrides saved config even for a different origin.
+    const cookieEnv = { [ENV_COOKIE]: "task_board_session_4000=sid_env", [ENV_UNLOCK_KEY]: "k".repeat(43) };
+    expect(hasEnvCredentials(cookieEnv)).toBe(true);
+    expect(resolveSession(savedCfg, "https://other.example.com", cookieEnv)).toEqual({
+      mode: "cookie",
+      source: "env",
+      cookieName: "task_board_session_4000",
+      cookieValue: "sid_env",
+      unlock: "k".repeat(43),
+    });
+
+    // Incomplete cookie env without unlock does NOT silently fall back to saved credentials.
+    expect(resolveSession(savedCfg, "https://board.example.com", { [ENV_COOKIE]: "a=b" })).toBeNull();
+
+    // Env bearer token works and overrides saved config.
+    expect(resolveSession(savedCfg, "https://other.example.com", { [ENV_TOKEN]: "tok_example123" })).toEqual({
+      mode: "bearer",
+      source: "env",
+      token: "tok_example123",
+    });
+
+    // Saved bearer token works for matching origin.
+    const bearerCfg = { server: "https://board.example.com", token: "tok_example123" };
+    expect(resolveSession(bearerCfg, "https://board.example.com", {})).toEqual({
+      mode: "bearer",
+      source: "config",
+      token: "tok_example123",
+    });
+  });
+});

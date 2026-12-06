@@ -1,0 +1,65 @@
+{
+  "name": "soltask",
+  "version": "0.1.0",
+  "description": "Zero-dependency CLI for task board management, workflow automation, and realtime monitoring",
+  "type": "module",
+  "bin": {
+    "soltask": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then(fs=>fs.rmSync('dist',{recursive:true,force:true}))\" && tsc && node -e \"import('node:fs').then(fs=>fs.chmodSync('dist/index.js',0o755))\"",
+    "typecheck": "tsc -p tsconfig.typecheck.json",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:ci": "vitest run --coverage",
+    "verify:package": "node scripts/verify-package.mjs",
+    "neutrality": "node scripts/check-neutrality.mjs",
+    "prepare": "husky",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm run test:ci && npm run neutrality -- --history && npm run verify:package && npm run neutrality -- --tarball"
+  },
+  "lint-staged": {
+    "*.{ts,js,mjs}": [
+      "eslint --fix"
+    ]
+  },
+  "keywords": [
+    "task-board",
+    "workflow",
+    "cli",
+    "zero-dependency",
+    "sse"
+  ],
+  "author": "Dong Tran <thiendong.iuh@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dongitran/soltask.git"
+  },
+  "homepage": "https://github.com/dongitran/soltask#readme",
+  "bugs": {
+    "url": "https://github.com/dongitran/soltask/issues"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^10.15.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.6.2",
+    "typescript": "~5.9.0",
+    "typescript-eslint": "^8.68.0",
+    "vitest": "^5.1.2"
+  }
+}

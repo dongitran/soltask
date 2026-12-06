@@ -1,0 +1,8 @@
+# Use the private denylist when this machine has one; otherwise the structural rules still run, and say so.
+if [ -n "$NEUTRALITY_DENYLIST" ] || [ -f "$HOME/.config/soltask-neutrality/denylist.txt" ]; then
+  neutrality_mode=""
+else
+  neutrality_mode="--structural-only"
+  echo "neutrality: no private denylist on this machine (NEUTRALITY_DENYLIST or ~/.config/soltask-neutrality/denylist.txt): structural rules only" >&2
+fi
+node scripts/check-neutrality.mjs --message-file "$1" $neutrality_mode

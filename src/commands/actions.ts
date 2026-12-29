@@ -1252,7 +1252,7 @@ function cancelAuthorizationWarnings(
   }
   const isOwner = savedRole === "owner";
   const isRequester =
-    viewerPubkey !== undefined && task.requester !== null && task.requester.toLowerCase() === viewerPubkey;
+    viewerPubkey !== undefined && task.requester?.toLowerCase() === viewerPubkey;
   const isMonitoringAdmin =
     (task.template === "remediation" || task.template === "incident") &&
     (channelRole === "admin" || channelRole === "owner");

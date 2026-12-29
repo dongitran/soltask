@@ -821,7 +821,7 @@ export function preflightNewTask(input: PreflightNewTaskInput): PreflightNewTask
       const rawCh = input.channel.trim();
       const chSlug = rawCh.replace(/^#/, "").toLowerCase();
       const channelMatches =
-        chSlug === fixedChannel.toLowerCase() || (resolvedChannel !== null && rawCh === resolvedChannel.id);
+        chSlug === fixedChannel.toLowerCase() || rawCh === resolvedChannel?.id;
       if (!channelMatches) {
         fixedMismatch = true;
       }
